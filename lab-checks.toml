@@ -1,0 +1,21 @@
+# D-118 pipeline: this file opts the repo in and lists the code checks (D-215, D-241). Checks run
+# inside lab-access's bubblewrap sandbox: no network, no /home, only a scratch copy writable.
+# NEXT #5770: the Go toolchain and module cache mount read-only with GOPROXY=off. The modcache
+# folder must hold the src/go.sum it was filled from; whenever src/go.sum changes, rerun
+# `go mod download` into modcache/mod and copy the new go.sum beside it.
+repo = "darkharrbor"
+
+[go]
+toolchain = "/usr/local/go"
+modcache = "/home/mrservon/.cache/lab/go/darkharrbor"
+module = "src"
+
+[[checks]]
+name = "go vet"
+argv = ["/bin/sh", "-c", "cd src && go vet ./..."]
+timeout_secs = 1200
+
+[[checks]]
+name = "go test"
+argv = ["/bin/sh", "-c", "cd src && go test ./... > /tmp/out 2>&1; s=$?; grep -E '^(--- FAIL|FAIL|panic)' /tmp/out | head -40; echo \"ok=$(grep -c '^ok' /tmp/out) fail=$(grep -c '^FAIL' /tmp/out)\"; exit $s"]
+timeout_secs = 1200
