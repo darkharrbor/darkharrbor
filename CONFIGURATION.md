@@ -2126,6 +2126,10 @@ so a value set in Compose is overridden by the same key here.
 | `HARRBOR_NNTP_CONNECTIONS` | `8` | Default per-provider NNTP connection count when no per-provider override is set |
 | `HARRBOR_NNTP_ACCOUNT_CONNECTIONS` | `0` | Verified Newshosting account connection limit; zero disables shared account budgeting |
 | `HARRBOR_NNTP_SAB_RESERVED_CONNECTIONS` | `0` | Maximum connections reserved for an external SABnzbd using the same Newshosting account |
+| `HARRBOR_NNTP_STRIPE` | `false` | Round-robin healthy NNTP providers per segment (NS-8.4) |
+| `HARRBOR_NNTP_PREWARM_BYTES` | `16777216` | Leading-byte prewarm budget after manifest resolution (16 MiB) |
+| `HARRBOR_READAHEAD_SEEK_WIDEN_MS` | `0` | Milliseconds NNTP readahead stays widened to the pool ceiling after a seek. `0` keeps width pinned at the ceiling always, identical to pre-NS-5.5 behaviour |
+| `HARRBOR_STREAM_STALL_WINDOW_SEC` | `3` | Seconds delivered throughput may stay below a file's bitrate, or read-ahead may stay dry, before stall failover engages (parallel secondary NNTP fetch and/or hash-proven cross-lane copy). `0` disables stall detection |
 
 For a shared Newshosting account, set the account limit from your provider
 plan and reserve the external SABnzbd server's configured maximum. DarkHarrbor
@@ -2136,10 +2140,6 @@ verified 100-connection account and a 30-connection SABnzbd reserve cap a
 95-connection DarkHarrbor configuration at 70 physical connections across
 all three pools. At least three DarkHarrbor connections must remain. Other
 named Usenet providers are unaffected.
-| `HARRBOR_NNTP_STRIPE` | `false` | Round-robin healthy NNTP providers per segment (NS-8.4) |
-| `HARRBOR_NNTP_PREWARM_BYTES` | `16777216` | Leading-byte prewarm budget after manifest resolution (16 MiB) |
-| `HARRBOR_READAHEAD_SEEK_WIDEN_MS` | `0` | Milliseconds NNTP readahead stays widened to the pool ceiling after a seek. `0` keeps width pinned at the ceiling always, identical to pre-NS-5.5 behaviour |
-| `HARRBOR_STREAM_STALL_WINDOW_SEC` | `3` | Seconds delivered throughput may stay below a file's bitrate, or read-ahead may stay dry, before stall failover engages (parallel secondary NNTP fetch and/or hash-proven cross-lane copy). `0` disables stall detection |
 
 ## Environment-Only Settings
 

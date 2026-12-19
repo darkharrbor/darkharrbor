@@ -41,7 +41,7 @@ func (c *Cache) diskWindowEnd(sess *readaheadSession, head int) int {
 	if head >= n-1 {
 		return n
 	}
-	bytes := min(int64(c.cfg.DiskReadaheadMB), c.cfg.DiskCacheSizeMB*90/100) * 1024 * 1024
+	bytes := min(int64(c.cfg.DiskReadaheadMB)*1024*1024, c.cfg.DiskCacheSizeMB*1024*1024*90/100)
 	limit := sess.diskOffsets[head+1] + bytes
 	return sort.Search(n, func(i int) bool { return sess.diskOffsets[i] >= limit })
 }

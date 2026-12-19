@@ -77,6 +77,9 @@ func TestDiskReadaheadEvictsInactiveBeforePlaying(t *testing.T) {
 	other := newFakeChunkSource("other", chunk, chunk)
 	sess := &readaheadSession{}
 	c.initDiskSession(sess, playing, playing.Chunks())
+	if end := c.diskWindowEnd(sess, 0); end != 4 {
+		t.Fatalf("small disk budget should allow three following chunks, end=%d", end)
+	}
 	for _, ref := range playing.Chunks()[:3] {
 		if _, err := c.GetChunk(context.Background(), playing, ModeDisk, ref); err != nil {
 			t.Fatal(err)
