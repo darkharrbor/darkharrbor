@@ -1,6 +1,7 @@
 package nntp
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -88,4 +89,55 @@ func FuzzParseNZB(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		_, _ = ParseNZB(data)
 	})
+}
+
+func BenchmarkRemuxSeekNZB(b *testing.B) {
+	var xml strings.Builder
+	xml.WriteString("<nzb><file><segments>")
+	for i := 1; i <= 80000; i++ {
+		fmt.Fprintf(&xml, `<segment number="%d" bytes="750000">part%d@example</segment>`, i, i)
+	}
+	xml.WriteString("</segments></file></nzb>")
+	data := []byte(xml.String())
+	b.ResetTimer()
+	for range b.N {
+		for range 2 {
+			if _, err := ParseNZB(data); err != nil {
+				b.Fatal(err)
+			}
+			ContentKey(data)
+		}
+	}
+}
+
+func TestRemuxSeekReusesXMLWithoutSharingMutableFiles(t *testing.T) {
+	raw := []byte("<nzb>" + strings.Repeat(" ", 256<<10) + `<file subject="a.mkv"><groups><group>test</group></groups><segments><segment number="1" bytes="5">one</segment></segments></file></nzb>`)
+	first, err := ParseNZB(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := lastNZB.Load()
+	first.Files[0].Subject = "edited"
+	first.Files[0].Groups[0] = "edited"
+	first.Files[0].Segments[0].MessageID = "edited"
+	key := ContentKey(raw)
+	second, err := ParseNZB(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry == nil || entry != lastNZB.Load() || entry.contentKey != key {
+		t.Fatal("seek did not reuse parsed NZB and key")
+	}
+	f := second.Files[0]
+	if f.Subject != "a.mkv" || f.Groups[0] != "test" || f.Segments[0].MessageID != "one" {
+		t.Fatal("mutation escaped caller")
+	}
+	changed := []byte(strings.Replace(string(raw), "a.mkv", "b.mkv", 1))
+	other, err := ParseNZB(changed)
+	if err != nil || other.Files[0].Subject != "b.mkv" || ContentKey(changed) != key {
+		t.Fatal("identical articles must retain distinct file metadata")
+	}
+	if _, err := ParseNZB(raw[:len(raw)-1]); err == nil {
+		t.Fatal("accepted truncated NZB")
+	}
 }

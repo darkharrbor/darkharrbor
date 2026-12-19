@@ -1,0 +1,18 @@
+# D-20 secret-scan allowlist: placeholder credentials in test fixtures only (FINDING #8571).
+scripts/configure-aggregator_test.py assigned-secret
+src/cmd/darkharrbor/ns6_2_research_trigger_test.go assigned-secret
+src/cmd/darkharrbor/ts3_2_submitbudget_test.go assigned-secret
+src/internal/api/c0_5_sab_addurl_test.go assigned-secret
+src/internal/api/httpstream_api_test.go assigned-secret
+src/internal/api/httpstream_api_test.go gitleaks:generic-api-key
+src/internal/api/mediaflow_test.go gitleaks:generic-api-key
+src/internal/backup/recovery_test.go assigned-secret
+src/internal/backup/recovery_test.go gitleaks:generic-api-key
+src/internal/config/secrets_test.go assigned-secret
+src/internal/doctor/doctor_test.go assigned-secret
+src/internal/httpstream/httpstream_test.go gitleaks:generic-api-key
+src/internal/nntp/nzb_test.go assigned-secret
+src/internal/probe/probe_test.go assigned-secret
+src/internal/reactivequeue/router_test.go assigned-secret
+src/internal/reactivequeue/rx94_router_test.go assigned-secret
+src/internal/wizard/manual_arr_test.go assigned-secret

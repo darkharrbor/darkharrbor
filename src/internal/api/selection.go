@@ -733,7 +733,7 @@ func (s *Server) handleGetNZB(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := s.fetchNZBBytes(r.Context(), dlURL)
 	if err != nil {
-		s.log.Warn("getnzb: upstream fetch failed", "error", err)
+		s.log.Warn("getnzb: upstream fetch failed", "error", httpstream.Sanitize(err))
 		http.Error(w, "upstream nzb fetch failed", http.StatusBadGateway)
 		return
 	}

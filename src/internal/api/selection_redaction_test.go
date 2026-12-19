@@ -40,3 +40,24 @@ func TestSelectionSearchRedactsProwlarrRequestURL(t *testing.T) {
 		t.Fatalf("selection log lacks redaction marker: %s", rendered)
 	}
 }
+
+func TestGetNZBRedactsUpstreamURL(t *testing.T) {
+	origin := httptest.NewServer(http.NotFoundHandler())
+	origin.Close()
+	var logs bytes.Buffer
+	s := &Server{
+		cfg:           &config.Config{},
+		log:           slog.New(slog.NewTextHandler(&logs, nil)),
+		nzbProxyCache: map[string]string{"item": origin.URL + "/download?apikey=do-not-log"},
+	}
+	w := httptest.NewRecorder()
+	s.handleGetNZB(w, httptest.NewRequest(http.MethodGet, "/getnzb/item", nil))
+	if w.Code != http.StatusBadGateway || !strings.Contains(logs.String(), "upstream fetch failed") {
+		t.Fatalf("missing upstream failure, status %d", w.Code)
+	}
+	for _, private := range []string{origin.URL, "do-not-log"} {
+		if strings.Contains(logs.String(), private) || strings.Contains(w.Body.String(), private) {
+			t.Fatal("upstream request URL leaked")
+		}
+	}
+}
