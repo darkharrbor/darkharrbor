@@ -323,7 +323,7 @@ func (s *Server) eligibleTorrents(r *http.Request, torrents []prowlarr.Release, 
 		}
 		items = append(items, torznabItem{
 			Title: title, InfoHash: c.hash, Size: c.rel.Size,
-			Magnet: magnet, Category: category, PubDate: pd, Protocol: "torrent",
+			Magnet: magnet, Category: category, PubDate: pd, Protocol: "torrent", Indexer: c.rel.Indexer,
 		})
 	}
 	return items
@@ -572,7 +572,7 @@ func (s *Server) nzbItem(rel prowlarr.Release, category, pubDate string) torznab
 	return torznabItem{
 		Title: title, Size: rel.Size, Category: category,
 		PubDate:  stablePubDate(rel.PublishDate, pubDate),
-		Protocol: "usenet", NZBToken: token,
+		Protocol: "usenet", NZBToken: token, Indexer: rel.Indexer,
 	}
 }
 

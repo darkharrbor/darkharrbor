@@ -263,6 +263,11 @@ func (s *Server) torznabSearch(w http.ResponseWriter, r *http.Request, searchTyp
 
 	items = filterByProtocol(items, protoOnly)
 	sortItemsByPubDate(items)
+	if isMediaSearchType(searchType) {
+		sort.SliceStable(items, func(i, j int) bool {
+			return mediaSourcePriority(items[i]) < mediaSourcePriority(items[j])
+		})
+	}
 
 	s.torznabCacheSet(cacheKey, items)
 	page, total := pageItems(items, offset, limit)
@@ -426,6 +431,7 @@ type torznabItem struct {
 	// Protocol is "torrent" (default) or "usenet". Usenet items render an
 	// application/x-nzb enclosure pointing at DH's /getnzb proxy.
 	Protocol string
+	Indexer  string // source name for music/book selection priority
 	// NZBToken is the /getnzb proxy token for usenet items.
 	NZBToken string
 	// TVDBID/IMDBID/TMDBID are echoed back exactly as the arr supplied them

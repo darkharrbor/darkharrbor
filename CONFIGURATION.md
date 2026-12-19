@@ -1705,6 +1705,7 @@ separate, less-checked path.
 | `HARRBOR_PROWLARR_INDEXER_IDS` | (all) | Optional indexer ID filter |
 | `HARRBOR_PROWLARR_MEDIA_TAG` | (none) | Prowlarr tag whose indexers serve music, audiobook and e-book searches |
 | `HARRBOR_PROWLARR_MEDIA_INDEXER_IDS` | (none) | Optional music/book indexer ID list; wins over the tag |
+| `HARRBOR_PROWLARR_SOURCE_DAILY_LIMITS` | (none) | Comma-separated indexer ID:daily search count pairs, e.g. `25:5000,26:1000` |
 
 When both are set, DarkHarrbor fans searches to Prowlarr, prefilters by cache
 status, and returns only releases that an enabled lane can fulfill. The arr
@@ -1724,13 +1725,25 @@ searches go only to the music/book indexers: `HARRBOR_PROWLARR_MEDIA_INDEXER_IDS
 when set, else the indexers carrying `HARRBOR_PROWLARR_MEDIA_TAG` (no
 indexers if that tag does not exist), else every enabled indexer whose
 Prowlarr capabilities list an audio or book category. TV and movie searches
-keep using `HARRBOR_PROWLARR_INDEXER_IDS` and are unchanged. The fields are
+keep using `HARRBOR_PROWLARR_INDEXER_IDS`. The fields are
 joined into one text query, because some indexers (DrunkenSlug) have no
 structured audio search. `darkharrbor prowlarr-media-tag [--label NAME]`
 creates the tag (default `darkharrbor-media`) and seeds it with the enabled
 indexers that carry those categories; an existing tag is never changed, so
 indexers you remove from it stay removed. Set `HARRBOR_PROWLARR_MEDIA_TAG` to
 the same label afterwards.
+
+Each Prowlarr indexer has one durable search counter shared by movie, TV,
+music and book searches. Counts reset at UTC midnight. Unconfigured indexers
+and DrunkenSlug have no daily cap. Searches are spaced by at least two seconds
+per indexer, and successive failures back off exponentially. Three failures
+open the circuit for one hour; an HTTP 429 starts with a one-minute cooldown.
+Only requests sent by DarkHarrbor are counted, including failed searches.
+Prowlarr polls and other applications' requests are outside this counter.
+Use the indexer IDs and confirmed subscription limits in
+`HARRBOR_PROWLARR_SOURCE_DAILY_LIMITS`. The SQLite
+`source_search_budgets` table exposes `source_id`, UTC `day`, `searches`,
+`failures`, and `next_allowed` (Unix milliseconds).
 
 **Topology:** register DarkHarrbor as `Torznab` at `/torznab/torrent-only` and
 `Newznab` at `/torznab/usenet-only` in each arr (not a single combined feed —

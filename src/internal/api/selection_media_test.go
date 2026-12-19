@@ -59,6 +59,7 @@ func TestRequestedMediaCategories(t *testing.T) {
 type mediaFakeProwlarr struct {
 	mu       sync.Mutex
 	searches []url.Values
+	response string
 }
 
 func (f *mediaFakeProwlarr) serve(w http.ResponseWriter, r *http.Request) {
@@ -76,6 +77,10 @@ func (f *mediaFakeProwlarr) serve(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.searches = append(f.searches, r.URL.Query())
 		f.mu.Unlock()
+		if f.response != "" {
+			_, _ = io.WriteString(w, f.response)
+			return
+		}
 		_, _ = io.WriteString(w, `[
 		 {"title":"Bill.Withers-Just.As.I.Am-FLAC","guid":"g1","downloadUrl":"https://example.invalid/a.nzb","protocol":"usenet","size":300000000,"categories":[{"id":3040}]},
 		 {"title":"Some.Show.S01E01.1080p","guid":"g2","downloadUrl":"https://example.invalid/b.nzb","protocol":"usenet","size":900000000,"categories":[{"id":5040}]}
@@ -194,5 +199,21 @@ func TestTorznabMusicSearchUsesConfiguredTag(t *testing.T) {
 	if len(f.searches) != 1 || !reflect.DeepEqual(f.searches[0]["indexerIds"], []string{"4"}) ||
 		!reflect.DeepEqual(f.searches[0]["categories"], []string{"3000"}) {
 		t.Fatalf("tagged music search = %v", f.searches)
+	}
+}
+
+func TestMediaSearchPrioritizesDrunkenSlug(t *testing.T) {
+	s, f := newMediaServer(t)
+	f.response = `[
+	  {"title":"Newer other source","guid":"other","downloadUrl":"https://example.invalid/other.nzb","protocol":"usenet","indexer":"Other","publishDate":"2026-12-18T12:00:00Z","categories":[{"id":3000}]},
+	  {"title":"Older DrunkenSlug release","guid":"slug","downloadUrl":"https://example.invalid/slug.nzb","protocol":"usenet","indexer":"DrunkenSlug","publishDate":"2025-12-18T12:00:00Z","categories":[{"id":3000}]}
+	]`
+	rec := httptest.NewRecorder()
+	s.handleTorznab(rec, httptest.NewRequest(http.MethodGet, "/torznab/usenet-only/api?t=music&q=test", nil))
+	body := rec.Body.String()
+	slug := strings.Index(body, "Older DrunkenSlug release")
+	other := strings.Index(body, "Newer other source")
+	if slug < 0 || other < 0 || slug > other {
+		t.Fatalf("music source order: %s", body)
 	}
 }

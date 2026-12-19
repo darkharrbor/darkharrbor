@@ -188,3 +188,15 @@ func (s *Server) mediaSelectionSearch(r *http.Request, q url.Values, searchType 
 	}
 	return selectionSearchResult{items: items, outcome: searchbudget.ResultFound}
 }
+
+// Music searches prefer the unlimited Usenet source, then other Usenet,
+// then cached torrent sources. The YouTube API is the app's final fallback.
+func mediaSourcePriority(item torznabItem) int {
+	if item.Protocol != "usenet" {
+		return 2
+	}
+	if strings.EqualFold(strings.TrimSpace(item.Indexer), "DrunkenSlug") {
+		return 0
+	}
+	return 1
+}

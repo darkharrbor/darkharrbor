@@ -91,14 +91,15 @@ func assertCurrentReleaseData(t *testing.T, ctx context.Context, db *sql.DB) {
 	if err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
+	// 46 adds the durable per-source search counters (NEXT #2441).
 	// Bumped to 45 by RX-9.4 (RD-34 D8), which adds
 	// 0045_arr_instance_destinations.sql so the reactive router can source
 	// wizard-discovered instances instead of environment-declared arrs.
 	// Previously bumped to 44 by RX-9.6 (RD-32), which adds
 	// 0044_playback_coverage_declared_size.sql so coverage can be discarded
 	// when an identity's declared release size changes.
-	if version != 45 {
-		t.Fatalf("schema version = %d, want 45", version)
+	if version != 46 {
+		t.Fatalf("schema version = %d, want 46", version)
 	}
 
 	item, err := New(db).GetItemByID(ctx, "release-item")
