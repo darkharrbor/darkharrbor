@@ -52,8 +52,14 @@ func mediaFamilyOf(searchType string) int {
 // mediaSearchTypeFromCats returns "music" or "book" when a generic t=search
 // asks only for audio or book categories. Any TV or movie category, or no
 // media category, returns "" so the existing TV/movie routing is unchanged.
+//
+// A request that mixes audio and book categories (cat=3000,7020 or
+// cat=7020,3000) is always answered by the music lane, whatever the order:
+// one search goes to one family's indexers, the audio family already holds
+// audiobooks (3030), and requestedMediaCategories then drops the book
+// categories. Clients that want e-books ask t=book or book categories only.
 func mediaSearchTypeFromCats(cat string) string {
-	found := ""
+	audio, book := false, false
 	for _, c := range strings.Split(cat, ",") {
 		n, err := strconv.Atoi(strings.TrimSpace(c))
 		if err != nil {
@@ -61,20 +67,22 @@ func mediaSearchTypeFromCats(cat string) string {
 		}
 		switch prowlarr.MediaFamily(n) {
 		case prowlarr.CatAudio:
-			if found == "" {
-				found = searchTypeMusic
-			}
+			audio = true
 		case prowlarr.CatBooks:
-			if found == "" {
-				found = searchTypeBook
-			}
+			book = true
 		default:
 			if (n >= 2000 && n < 3000) || (n >= 5000 && n < 6000) {
 				return ""
 			}
 		}
 	}
-	return found
+	switch {
+	case audio:
+		return searchTypeMusic
+	case book:
+		return searchTypeBook
+	}
+	return ""
 }
 
 // requestedMediaCategories keeps the requested categories that belong to the

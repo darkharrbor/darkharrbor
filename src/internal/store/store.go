@@ -298,6 +298,16 @@ func (s *Store) UpdateItemState(ctx context.Context, item *Item, next ItemState,
 		return fmt.Errorf("state transition conflict: item %s is already terminal in state %q", item.ID, prev)
 	}
 
+	// A failed item must say why. Many failure paths pass the reason only
+	// as message; without this the row (and the arr's history view) showed
+	// a failure with an empty error. An explicit ErrorMessage still wins,
+	// except a "waiting: " deferral note, which the failure supersedes.
+	if next == StateFailed && strings.TrimSpace(message) != "" &&
+		(item.ErrorMessage == nil || strings.TrimSpace(*item.ErrorMessage) == "" || strings.HasPrefix(*item.ErrorMessage, "waiting: ")) {
+		m := message
+		item.ErrorMessage = &m
+	}
+
 	metaJSON, err := json.Marshal(item.Metadata)
 	if err != nil {
 		return fmt.Errorf("marshal metadata: %w", err)
@@ -503,6 +513,21 @@ func (s *Store) ListOrphanedRemoteBefore(ctx context.Context, cutoff time.Time, 
 	}
 	defer func() { _ = rows.Close() }()
 	return scanItems(rows)
+}
+
+// RemoteIDSharedWithLive reports whether an item other than excludeID that
+// is not removed or failed is bound to remoteID. TorBox dedups createtorrent
+// by hash, so a failed item's transfer can be the one a live item streams
+// from; callers releasing a failed item's provider resource must skip it then.
+func (s *Store) RemoteIDSharedWithLive(ctx context.Context, remoteID, excludeID string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM items WHERE remote_id = ? AND id <> ? AND state NOT IN ('removed','failed')`,
+		remoteID, excludeID).Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("remote id shared with live: %w", err)
+	}
+	return n > 0, nil
 }
 
 // GetItemsByInfoHash returns ALL items with the given info_hash (there may be

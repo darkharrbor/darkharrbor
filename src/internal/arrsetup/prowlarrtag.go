@@ -26,7 +26,10 @@ type MediaTagResult struct {
 // capabilities carry audio (3000) or book (7000) categories. A tag already on
 // any indexer is left exactly as it is: the owner may have removed indexers
 // from it on purpose, so a re-run never re-adds them. An existing tag on no
-// indexer is seeded like a new one. Safe to re-run.
+// indexer is seeded like a new one. Safe to re-run, but a run that fails
+// after tagging some indexers leaves the tag in use, so a re-run does not add
+// the rest; on error the result's Tagged lists what was tagged so the caller
+// can say so.
 func EnsureProwlarrMediaTag(ctx context.Context, baseURL, apiKey, selfBaseURL, label string) (MediaTagResult, error) {
 	label = strings.TrimSpace(label)
 	if label == "" {

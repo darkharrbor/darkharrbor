@@ -186,6 +186,9 @@ func main() {
 
 	level := configuredLogLevel(cfg)
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
+	if soft := applyCgroupMemoryLimit(); soft > 0 {
+		log.Info("memory: soft limit set from container limit", "gomemlimit_bytes", soft)
+	}
 	for _, warning := range cfg.StartupWarnings {
 		log.Warn("configuration warning", "detail", warning)
 	}
@@ -298,12 +301,13 @@ func main() {
 		applyFreeFallback()
 		log.Warn("plan discovery skipped, using config defaults", "reason", "HARRBOR_TORBOX_API_TOKEN is empty")
 	} else {
-		discCtx, discCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		info, discErr := torboxClient.GetUserInfo(discCtx)
-		discCancel()
+		info, discErr := discoverTorBoxPlan(context.Background(), log, torboxClient.GetUserInfo, planDiscoveryBackoff)
 		if discErr != nil {
 			applyFreeFallback()
-			log.Warn("plan discovery failed, using config defaults", "error", discErr)
+			// The fallback is the conservative free-tier policy: no TorBox
+			// usenet, no News Server, free-tier slot rules. On a paid
+			// account that disables lanes until the next restart, so say so.
+			log.Error("plan discovery failed, using conservative free-tier defaults until restart (TorBox usenet and News Server disabled)", "error", discErr)
 		} else {
 			accountNow := time.Now()
 			dSlots, dMaxBytes, dUsenet, dFreeTier := torbox.ResolveCaps(info, accountNow)
@@ -367,6 +371,19 @@ func main() {
 	prober := probe.New(log, cfg.Probe.Timeout)
 	writer := output.NewStrmWriter(cfg.Data.Strm, stagingRoot)
 	writer.SetStreamSecret(cfg.Server.StreamSecret)
+	// A release folder held by a terminal (removed/failed) or vanished item
+	// may be reclaimed by a live re-grab of the same release; a live owner
+	// still blocks (A-B14). Lookup errors keep the folder.
+	writer.SetOwnerLiveProbe(func(ctx context.Context, itemID string) (bool, error) {
+		owner, err := st.GetItemByID(ctx, itemID)
+		if err != nil {
+			return true, err
+		}
+		if owner == nil {
+			return false, nil
+		}
+		return owner.State != store.StateRemoved && owner.State != store.StateFailed, nil
+	})
 	if sidecars, sidecarErr := sidecar.New(st, sidecar.Options{}); sidecarErr != nil {
 		log.Error("sidecar registry unavailable", "error", sidecarErr)
 	} else {
@@ -858,6 +875,13 @@ func main() {
 			return nntp.Config{}, fmt.Errorf("torbox news server: fetch credentials: %w", err)
 		}
 		if torbox.IsMaskedPassword(acct.Password) {
+			if !cfg.TorBox.NewsAllowPasswordReset {
+				// A fresh database (reinstall, second instance, restored
+				// backup without this row) used to reset the account-wide
+				// password here unconditionally, silently breaking every
+				// other consumer of it. Opt in explicitly instead.
+				return nntp.Config{}, fmt.Errorf("%w: TorBox News Server password is masked and no stored credential exists; set HARRBOR_TORBOX_NEWS_ALLOW_PASSWORD_RESET=true to let DarkHarrbor reset it (this invalidates the current News Server password everywhere else it is used)", provider.ErrNotConfigured)
+			}
 			log.Warn("torbox news server: no persisted credential and current password is masked; performing a one-time reset to obtain a usable value (this invalidates any previously-issued News Server password for this account)")
 			resetCtx, resetCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			acct, err = torboxClient.ResetUsenetProviderPassword(resetCtx)
@@ -1151,7 +1175,7 @@ func main() {
 	// reported, well past FailedRetention's 24h default, simply because
 	// pruning hadn't ticked yet since the last restart).
 	runPruneCycle(ctx, log, st, writer, cfg.Lifecycle.RemovedRetention)
-	runFailedPruneCycle(ctx, log, st, writer, cfg.Lifecycle.FailedRetention, cfg.Arrs)
+	runFailedPruneCycle(ctx, log, st, writer, cfg.Lifecycle.FailedRetention, cfg.Arrs, srv.JanitorCleanup)
 
 	// A-B6: one-time orphan purge for satellite tables (segment_offsets, strm_blobs,
 	// item_file_probes, item_stream_failures, synthetic_release). These tables
@@ -1386,7 +1410,7 @@ func main() {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					runFailedPruneCycle(ctx, log, st, writer, cfg.Lifecycle.FailedRetention, cfg.Arrs)
+					runFailedPruneCycle(ctx, log, st, writer, cfg.Lifecycle.FailedRetention, cfg.Arrs, srv.JanitorCleanup)
 				}
 			}
 		}()
@@ -2063,7 +2087,7 @@ func submitItem(
 ) {
 	// NZB items route to NNTP, not debrid lanes.
 	if item.SourceType == store.SourceTypeNZB {
-		log.Info("submit: NZB item routed to NNTP lane (recovery path)", "item_id", item.ID)
+		log.Debug("submit: NZB item routed to NNTP lane (recovery path)", "item_id", item.ID)
 		return
 	}
 
@@ -2086,14 +2110,21 @@ func submitItem(
 	// Walk lanes independently. Each lane's gate makes its own oracle +
 	// governor decision. We stop at the first lane that both accepts the
 	// item AND successfully submits it to the provider.
-	var lastGateErr error
+	var lastReason string
+	var retryable bool
 	for _, lane := range lanes {
-		accepted, resp := submitViaLane(ctx, log, lane, st, item)
+		accepted, resp, rejectErr := submitViaLane(ctx, log, lane, st, item)
+		if errors.Is(rejectErr, errSubmitRescheduled) {
+			// Retryable createtask error: submitViaLane already set the
+			// backoff. Failing the item here (as before) discarded it.
+			return
+		}
 		if !accepted {
-			// Gate rejected — try next lane. lastGateErr captures the most
-			// recent rejection reason for the final-failure message.
-			if lastGateErr == nil {
-				lastGateErr = fmt.Errorf("all lanes rejected: %s gate rejected", lane.prov.Name())
+			if rejectErr != nil {
+				lastReason = lane.prov.Name() + ": " + httpstream.Sanitize(rejectErr)
+				if provider.IsRetryable(rejectErr) {
+					retryable = true
+				}
 			}
 			continue
 		}
@@ -2104,25 +2135,62 @@ func submitItem(
 		}
 
 		// Success: bind item to this lane's provider and persist.
+		if item.ErrorMessage != nil && strings.HasPrefix(*item.ErrorMessage, "waiting: ") {
+			item.ErrorMessage = nil
+		}
 		persistSubmitResult(ctx, log, lane.prov, lane.gov, st, item, resp)
 		return
 	}
 
-	// All lanes rejected. If any rejection was retryable (governor budget
-	// exhausted, slot full), schedule a retry rather than permanently failing.
-	// If all rejections are hard (non-retryable gate errors), fail permanently.
-	if lastGateErr != nil {
-		log.Warn("submit: all provider lanes rejected",
-			"item_id", item.ID,
-			"display_name", item.DisplayName,
-			"error", lastGateErr,
-		)
-		msg := lastGateErr.Error()
-		item.ErrorMessage = &msg
-		if err := st.UpdateItemState(ctx, item, store.StateFailed, msg); err != nil {
-			log.Error("submit: persist all-lanes-rejected failed state", "item_id", item.ID, "error", err)
-		}
+	// All lanes rejected. A transient rejection (slots full, provider
+	// cooldown) reschedules with backoff, bounded by maxSubmitDeferrals;
+	// anything else, or an exhausted bound, fails the item with the reason.
+	if retryable && deferSubmitItem(ctx, log, st, item, lastReason) {
+		return
 	}
+	msg := "all provider lanes rejected"
+	if lastReason != "" {
+		msg += " (last: " + lastReason + ")"
+	}
+	log.Warn("submit: all provider lanes rejected",
+		"item_id", item.ID,
+		"display_name", item.DisplayName,
+		"last_reason", lastReason,
+	)
+	item.ErrorMessage = &msg
+	if err := st.UpdateItemState(ctx, item, store.StateFailed, msg); err != nil {
+		log.Error("submit: persist all-lanes-rejected failed state", "item_id", item.ID, "error", err)
+	}
+}
+
+// errSubmitRescheduled is returned by submitViaLane when a retryable
+// createtask error has already scheduled the item's next attempt.
+var errSubmitRescheduled = errors.New("submit rescheduled")
+
+// maxSubmitDeferrals bounds rescheduling of a submit refused for a
+// transient reason: 30 s doubling to a 10 min cap, 12 tries (~85 min).
+// Mirrors api.maxSubmitDeferrals for the inline submit path.
+const maxSubmitDeferrals = 12
+
+func deferSubmitItem(ctx context.Context, log *slog.Logger, st *store.Store, item *store.Item, reason string) bool {
+	if item.RetryCount >= maxSubmitDeferrals {
+		return false
+	}
+	delay := 30 * time.Second << item.RetryCount
+	if delay > 10*time.Minute || delay <= 0 {
+		delay = 10 * time.Minute
+	}
+	next := time.Now().Add(delay)
+	item.NextRunAt = &next
+	item.RetryCount++
+	msg := "waiting: " + reason
+	item.ErrorMessage = &msg
+	if err := st.UpdateItem(ctx, item); err != nil {
+		log.Error("submit: persist deferral failed", "item_id", item.ID, "error", err)
+		return false
+	}
+	log.Info("submit: deferred (transient refusal)", "item_id", item.ID, "reason", reason, "attempt", item.RetryCount, "next_in", delay)
+	return true
 }
 
 // submitViaLane attempts submission through one provider lane.
@@ -2137,7 +2205,7 @@ func submitViaLane(
 	lane providerLane,
 	st *store.Store,
 	item *store.Item,
-) (accepted bool, resp *provider.CreateTaskResponse) {
+) (accepted bool, resp *provider.CreateTaskResponse, rejectErr error) {
 	provName := lane.prov.Name()
 	llog := log.With("item_id", item.ID, "display_name", item.DisplayName, "provider", provName)
 
@@ -2145,7 +2213,7 @@ func submitViaLane(
 	result, gateErr := lane.gate.Check(ctx, item)
 	if gateErr != nil {
 		llog.Debug("submit: lane gate rejected", "error", gateErr)
-		return false, nil // not accepted by this lane; caller tries next
+		return false, nil, gateErr // not accepted by this lane; caller tries next
 	}
 
 	llog.Info("submit: cachegate passed", "cached", result.Cached)
@@ -2165,7 +2233,7 @@ func submitViaLane(
 			if err := st.UpdateItem(ctx, item); err != nil {
 				log.Error("submit: persist retry state", "item_id", item.ID, "error", err)
 			}
-			return false, nil
+			return false, nil, errSubmitRescheduled
 		}
 		// Non-retryable (DMCA block, auth failure, etc.): fail the item.
 		msg := submitErr.Error()
@@ -2173,7 +2241,7 @@ func submitViaLane(
 		if err := st.UpdateItemState(ctx, item, store.StateFailed, msg); err != nil {
 			log.Error("submit: persist non-retryable failed state", "item_id", item.ID, "error", err)
 		}
-		return true, nil // accepted by gate; submit failed non-retryably; stop walking
+		return true, nil, nil // accepted by gate; submit failed non-retryably; stop walking
 	}
 
 	// Record uncached add against this lane's governor budget.
@@ -2183,7 +2251,42 @@ func submitViaLane(
 		}
 	}
 
-	return true, provResp
+	return true, provResp, nil
+}
+
+// planDiscoveryBackoff is the wait before each retry of a transient plan
+// discovery failure (429, 5xx, transport): ~65 s in all. A single TorBox 429
+// at boot used to drop a Pro account to the free-tier fallback until the next
+// restart (measured 2026-10-17 on a restart during a TorBox incident).
+var planDiscoveryBackoff = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 18 * time.Second, 30 * time.Second}
+
+// planDiscoveryAttemptTimeout bounds one GetUserInfo call. It covers the
+// client's own 429 hold: the TorBox policy limiter makes a query wait out a
+// Retry-After, and with the earlier 10 s bound the attempt timed out behind
+// such a hold and was not retried (measured 2026-10-17, test instance boot:
+// "rate limiter wait: torbox policy: hold wait (query): context deadline
+// exceeded" -> free-tier fallback).
+const planDiscoveryAttemptTimeout = 30 * time.Second
+
+// discoverTorBoxPlan calls getUserInfo with planDiscoveryAttemptTimeout per
+// attempt, retrying errors marked retryable and attempts that ran out their
+// own timeout while the parent context is still live.
+func discoverTorBoxPlan(ctx context.Context, log *slog.Logger, getUserInfo func(context.Context) (*torbox.UserInfo, error), backoff []time.Duration) (*torbox.UserInfo, error) {
+	for attempt := 0; ; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, planDiscoveryAttemptTimeout)
+		info, err := getUserInfo(attemptCtx)
+		cancel()
+		transient := provider.IsRetryable(err) || (errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil)
+		if err == nil || !transient || attempt >= len(backoff) {
+			return info, err
+		}
+		log.Warn("plan discovery: transient failure, retrying", "error", err, "attempt", attempt+1, "retry_in", backoff[attempt])
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoff[attempt]):
+		}
+	}
 }
 
 // isRetryableSubmitError reports whether a provider submit error is transient
@@ -2541,9 +2644,21 @@ func resolveItem(
 
 	// The queued/remote id ladder moved verbatim into the TorBox adapter
 	// (Poll, internal/torbox/adapter.go).
-	status, err := prov.Poll(ctx, item)
+	// Bounded: the resolver handles items one at a time, and a TorBox 429
+	// hold made one Poll wait 3 min 40 s, stalling every other item --
+	// usenet ones included (measured 2026-10-17, test instance).
+	pollCtx, pollCancel := context.WithTimeout(ctx, resolverPollTimeout)
+	status, err := prov.Poll(pollCtx, item)
+	pollCancel()
 
 	if err != nil {
+		if transientProviderErr(ctx, err) {
+			// A provider incident is not a failed attempt on this item:
+			// counting it exhausted maxResolveAttempts in ~3 min of 429s.
+			log.Warn("resolver: get status deferred (provider busy or unreachable)", "item_id", item.ID, "error", err)
+			scheduleResolvePoll(ctx, log, st, item, time.Now, 30*time.Second)
+			return
+		}
 		log.Warn("resolver: get status failed", "item_id", item.ID, "error", err)
 		scheduleResolveRetry(ctx, log, st, item, 30*time.Second, err.Error())
 		return
@@ -2749,6 +2864,7 @@ func resolveItem(
 		// Absent/malformed target file abstains (preflightOK stays true)
 		// rather than guessing a failure DH has no evidence for.
 		preflightOK := true
+		preflightInconclusive := false
 		preflightFile := largestCachedFile(cachedFiles)
 		if preflightFile != nil && preflightFile.RequestDLURL != "" {
 			pfFileID := preflightFile.FileID
@@ -2765,6 +2881,15 @@ func resolveItem(
 				pfWindowBytes, preflightReresolve, nil, torrentGov, accountgov.PriorityGrab, item.ID)
 			pfCancel()
 			preflightOK = pfErr == nil && pfRangeCapable
+			if pfErr != nil && transientProviderErr(ctx, pfErr) {
+				// A 429, 5xx, transport error or timeout is no evidence the
+				// cached content is broken. Treating it as a failed preflight
+				// sent a good release to repair, which exhausted at once and
+				// blacklisted it for 7 days. Abstain, like a missing target.
+				log.Warn("resolver: grab-time preflight inconclusive (transient), not treated as broken", "item_id", item.ID, "error", pfErr)
+				preflightOK = true
+				preflightInconclusive = true
+			}
 			if !preflightOK {
 				if pfErr != nil {
 					log.Warn("resolver: grab-time preflight capability probe failed", "item_id", item.ID, "error", pfErr)
@@ -2779,7 +2904,7 @@ func resolveItem(
 			// stream writers already record, filling the third source
 			// TS-5.1 declared but deliberately left unwired for this row
 			// (internal/availability.SourcePreflight).
-			if item.Provider != nil {
+			if item.Provider != nil && !preflightInconclusive {
 				if hash := canonicalTorrentHash(item, nil); hash != "" {
 					if provNorm, ok := availability.NormalizeProvider(*item.Provider); ok {
 						if hashNorm, ok := availability.NormalizeHash(hash); ok {
@@ -3095,6 +3220,19 @@ func resolveItem(
 	}
 }
 
+// resolverPollTimeout bounds one provider status poll in the resolve cycle.
+const resolverPollTimeout = 20 * time.Second
+
+// transientProviderErr reports a provider error worth waiting out: marked
+// retryable (429, 5xx, transport) or a call that ran out its own deadline
+// while the parent context is still live.
+func transientProviderErr(parent context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	return provider.IsRetryable(err) || (errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil)
+}
+
 // scheduleResolvePoll schedules normal provider-state observation without
 // consuming the error retry budget. Downloading and dead-sentinel-within-grace
 // are provider states, not failed resolve attempts; counting them against
@@ -3249,6 +3387,11 @@ func backfillTorrentMeta(ctx context.Context, log *slog.Logger, prov provider.Pr
 	}
 
 	data, err := src.FetchTorrentFile(ctx, *item.RemoteID)
+	if errors.Is(err, provider.ErrMetainfoUnavailable) {
+		log.Debug("resolver: torrentmeta backfill: provider has no metainfo for this item",
+			"item_id", item.ID, "info_hash", hash)
+		return
+	}
 	if err != nil {
 		log.Warn("resolver: torrentmeta backfill: provider metainfo fetch failed (non-fatal)",
 			"item_id", item.ID, "info_hash", hash, "error", err)
@@ -3998,7 +4141,17 @@ func pruneRemovedItems(ctx context.Context, log *slog.Logger, st *store.Store, w
 // was written (e.g. a multi-file NZB where only some files wrote before a
 // later one failed) — route through the same writer.Remove cleanup for
 // safety rather than assuming there's nothing to clean up.
-func pruneFailedItems(ctx context.Context, log *slog.Logger, st *store.Store, writer output.Writer, retention time.Duration) int64 {
+// failedReleaseRetryFor is how long a failed item whose provider transfer
+// could not be deleted is kept so the delete can be retried.
+const failedReleaseRetryFor = 24 * time.Hour
+
+// release, when non-nil, frees a failed item's provider transfer (TorBox
+// delete) before its row is deleted. Without it the failed row -- the only
+// record of the remote id -- vanished after FailedRetention (5 min), long
+// before the orphan-slot reclaimer's 30 min grace could see it, so every
+// failed uncached torrent kept an Allowed Active Slot until TorBox expired it
+// (measured 2026-10-17: 10/10 slots held by such orphans).
+func pruneFailedItems(ctx context.Context, log *slog.Logger, st *store.Store, writer output.Writer, retention time.Duration, release func(itemID string) bool) int64 {
 	if retention <= 0 {
 		return 0
 	}
@@ -4017,6 +4170,26 @@ func pruneFailedItems(ctx context.Context, log *slog.Logger, st *store.Store, wr
 		if writer != nil {
 			if err := writer.Remove(ctx, item); err != nil {
 				log.Warn("prune: remove local output for failed item failed (non-fatal)", "item_id", item.ID, "error", err)
+			}
+		}
+		if release != nil && item.RemoteID != nil && *item.RemoteID != "" {
+			shared, serr := st.RemoteIDSharedWithLive(ctx, *item.RemoteID, item.ID)
+			switch {
+			case serr != nil:
+				log.Warn("prune: check shared remote id failed; keeping failed item for next cycle", "item_id", item.ID, "error", serr)
+				continue
+			case !shared:
+				if !release(item.ID) {
+					// Provider delete failed (e.g. a 429 hold or TorBox
+					// "download server offline"). The row holds the only
+					// copy of the remote id, so keep it and retry next
+					// cycle, up to failedReleaseRetryFor.
+					if time.Since(item.UpdatedAt) < failedReleaseRetryFor {
+						log.Warn("prune: provider release failed; keeping failed item for retry", "item_id", item.ID)
+						continue
+					}
+					log.Warn("prune: provider release still failing; deleting row (provider expires the transfer)", "item_id", item.ID, "retry_for", failedReleaseRetryFor)
+				}
 			}
 		}
 		cleanedIDs = append(cleanedIDs, item.ID)
@@ -4055,8 +4228,8 @@ func pruneFailedItems(ctx context.Context, log *slog.Logger, st *store.Store, wr
 // its own retry-prevention (blacklist) purposes, and every extra minute an
 // arr keeps showing it in the queue is a minute the person might mistake
 // for "still broken" instead of "already handled, will try something else."
-func runFailedPruneCycle(ctx context.Context, log *slog.Logger, st *store.Store, writer output.Writer, retention time.Duration, arrs []config.ArrTarget) {
-	n := pruneFailedItems(ctx, log, st, writer, retention)
+func runFailedPruneCycle(ctx context.Context, log *slog.Logger, st *store.Store, writer output.Writer, retention time.Duration, arrs []config.ArrTarget, release func(itemID string) bool) {
+	n := pruneFailedItems(ctx, log, st, writer, retention, release)
 	if n > 0 {
 		notifyArrsRefresh(ctx, log, arrs)
 	}
@@ -4870,9 +5043,25 @@ func resolveNZBItem(
 	// Ordinary subjects retain the historical filtered-video index. A PAR2-
 	// recovered direct file carries its exact ParseNZB index in the WebDAV URL
 	// so playback cannot silently select a PAR2/NFO/other payload.
+	// Torrent parity (scopeVideoToReleaseTitle): an oversized pack posted
+	// under a single-season/episode title writes only the titled range. A
+	// keep-mask, not a filter, because non-exact entries are addressed by
+	// their position i in videoFiles.
+	subjects := make([]string, len(videoFiles))
+	for i, selection := range videoFiles {
+		subjects[i] = nzbSubjectFileName(selection.File.Subject)
+	}
+	inScope := output.ReleaseScopeKeep(item.DisplayName, subjects)
+	if skipped := countFalse(inScope); skipped > 0 {
+		log.Info("resolveNZB: scoped pack to release title", "files", len(videoFiles), "skipped", skipped)
+	}
+
 	var firstStrmPath string
 	var totalSize int64
 	for i, selection := range videoFiles {
+		if !inScope[i] {
+			continue
+		}
 		var strmPath, strmURL string
 		var err error
 		if exactVideoIndexes[selection.NZBFileIdx] {
@@ -4901,7 +5090,7 @@ func resolveNZBItem(
 			scheduleResolveRetry(ctx, log, st, item, 60*time.Second, "write NZB provider NFO failed")
 			return
 		}
-		if i == 0 {
+		if firstStrmPath == "" {
 			firstStrmPath = strmPath
 		}
 		totalSize += selection.File.TotalBytes
@@ -4978,6 +5167,9 @@ func resolveNZBItem(
 	if np := firstNNTPProvider(nntpProviders, usenetOrder, probeProviderUsed); np != nil {
 		targets := make([]nntp.SubtitleTarget, 0, len(videoFiles))
 		for i, selection := range videoFiles {
+			if !inScope[i] {
+				continue
+			}
 			targets = append(targets, nntp.SubtitleTarget{
 				Filename: selection.File.Subject,
 				FileID:   fmt.Sprintf("nzb-%d", i),
@@ -4995,7 +5187,7 @@ func resolveNZBItem(
 	}
 	log.Info("resolveNZB: strms written successfully",
 		"strm_path", firstStrmPath,
-		"file_count", len(videoFiles),
+		"file_count", len(videoFiles)-countFalse(inScope),
 	)
 	if err := st.UpdateItemState(ctx, item, store.StateReady, ""); err != nil {
 		// BUGFIX 2026-07-01 (torbox API-hit audit): same missing-backoff
@@ -5019,11 +5211,14 @@ func resolveNZBItem(
 	// B-N9: debounced arr refresh.
 	rn.Notify()
 	if np := nntpProviders[probeProviderUsed]; np != nil {
-		largestIndex := 0
-		for i := 1; i < len(videoFiles); i++ {
-			if videoFiles[i].File.TotalBytes > videoFiles[largestIndex].File.TotalBytes {
+		largestIndex := -1
+		for i := range videoFiles {
+			if inScope[i] && (largestIndex < 0 || videoFiles[i].File.TotalBytes > videoFiles[largestIndex].File.TotalBytes) {
 				largestIndex = i
 			}
+		}
+		if largestIndex < 0 {
+			largestIndex = 0
 		}
 		prewarmIndex := largestIndex
 		if exactVideoIndexes[videoFiles[largestIndex].NZBFileIdx] {
@@ -5052,10 +5247,12 @@ func resolveSevenZipItem(
 	rn *readyNotifier,
 	checkIdentity func(context.Context, *store.Item, int, int, *mediatruth.Facts),
 ) {
-	log = log.With("item_id", item.ID, "display_name", item.DisplayName)
+	// item_id/display_name are already bound by resolveNZBItem, the only
+	// caller; re-binding them repeated both attributes on every line.
 	var manifest nntp.SevenZipManifest
 	var totalSize int64
 	var winner string
+	unsupported := ""
 	for _, name := range usenetOrder {
 		provider := nntpProviders[name]
 		if provider == nil {
@@ -5064,12 +5261,31 @@ func resolveSevenZipItem(
 		built, size, err := provider.BuildSevenZipManifestForItem(ctx, item.ID, parsedNZB)
 		if err != nil {
 			// Parser/acquisition errors may carry source-controlled identifiers.
-			// Keep the operational signal while withholding raw error text.
-			log.Warn("resolve7z: manifest build failed on provider", "provider", name)
+			// Keep the operational signal while withholding raw error text;
+			// only a fixed, content-determined reason is named.
+			reason := sevenZipUnsupportedReason(err)
+			logReason := reason
+			if logReason == "" {
+				logReason = "fetch_or_parse"
+			}
+			log.Warn("resolve7z: manifest build failed on provider", "provider", name, "reason", logReason)
+			if reason != "" {
+				// The archive itself cannot be streamed (compressed, solid,
+				// encrypted header, unusable volume layout). Every provider
+				// serves the same bytes, so stop here instead of retrying the
+				// whole provider ladder maxResolveAttempts times, 90 s apart.
+				unsupported = reason
+				break
+			}
 			continue
 		}
 		manifest, totalSize, winner = built, size, name
 		break
+	}
+	if winner == "" && unsupported != "" {
+		item.RetryCount = maxResolveAttempts - 1
+		scheduleResolveRetry(ctx, log, st, item, 0, "7z archive cannot be streamed: "+unsupported)
+		return
 	}
 	if winner == "" {
 		scheduleResolveRetry(ctx, log, st, item, 90*time.Second, "build 7z manifest failed on every configured provider")
@@ -5086,6 +5302,18 @@ func resolveSevenZipItem(
 		if writeErr != nil {
 			log.Warn("resolve7z: write strm failed", "entry_idx", entry.EntryIdx, "error", writeErr)
 			scheduleResolveRetry(ctx, log, st, item, 60*time.Second, "write 7z stream pointer failed")
+			return
+		}
+		// The WebDAV 7z route and the stream route both address an entry
+		// by the numeric index at the end of the .strm URL; the name-based
+		// /dav URL writeNZBStrm produced made every 7z item 500 with
+		// "invalid materialized stream index" (measured 2026-10-17, the
+		// first 7z release that ever reached ready). Keep the file name
+		// and folder, point the content at the signed stream URL.
+		strmURL = writer.StreamURL(baseProxyURL, item.ID, strconv.Itoa(entry.EntryIdx))
+		if writeErr := atomicWriteFile(path, []byte(strmURL), 0o644); writeErr != nil {
+			log.Warn("resolve7z: write stream pointer failed", "entry_idx", entry.EntryIdx, "error", writeErr)
+			scheduleResolveRetry(ctx, log, st, item, 60*time.Second, "write 7z strm failed")
 			return
 		}
 		if stubAuthority == "db" {
@@ -5175,7 +5403,8 @@ func resolveRARItem(
 	nntpExpSvc *experience.Service,
 	checkIdentity func(context.Context, *store.Item, int, int, *mediatruth.Facts),
 ) {
-	log = log.With("item_id", item.ID, "display_name", item.DisplayName)
+	// item_id/display_name are already bound by resolveNZBItem, the only
+	// caller; re-binding them repeated both attributes on every line.
 
 	if parsedNZB.Password == "" {
 		parsedNZB.Password = item.Metadata.Password
@@ -5432,6 +5661,28 @@ func hintNZBArchiveType(files []nntp.NZBFile) archiveparser.Format {
 
 var nzbVideoExts = []string{".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".webm"}
 
+// countFalse counts the false entries of a keep-mask.
+func countFalse(keep []bool) int {
+	n := 0
+	for _, k := range keep {
+		if !k {
+			n++
+		}
+	}
+	return n
+}
+
+// nzbSubjectFileName extracts the quoted file name from an NZB subject
+// ("[01/20] - \"Show.S01E02.mkv\" yEnc"), or returns the subject unchanged.
+func nzbSubjectFileName(subject string) string {
+	if i := strings.IndexByte(subject, '"'); i >= 0 {
+		if j := strings.IndexByte(subject[i+1:], '"'); j >= 0 {
+			return subject[i+1 : i+1+j]
+		}
+	}
+	return subject
+}
+
 type nzbVideoSelection struct {
 	NZBFileIdx int
 	File       nntp.NZBFile
@@ -5493,6 +5744,24 @@ func isPAR2VideoName(name string) bool {
 	return false
 }
 
+// isPAR2SevenZipName reports a 7z volume name: x.7z or x.7z.NNN.
+func isPAR2SevenZipName(name string) bool {
+	lower := strings.ToLower(name)
+	if strings.HasSuffix(lower, ".7z") {
+		return true
+	}
+	i := strings.LastIndex(lower, ".7z.")
+	if i < 0 || len(lower)-(i+4) != 3 {
+		return false
+	}
+	for _, c := range lower[i+4:] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func isPAR2RARName(name string) bool {
 	lower := strings.ToLower(name)
 	if strings.HasSuffix(lower, ".rar") {
@@ -5519,27 +5788,38 @@ func applyPAR2FileMatches(
 	enriched.Files = append([]nntp.NZBFile(nil), parsedNZB.Files...)
 	exactVideoIndexes := make(map[int]bool)
 
-	requiredRAR := make(map[string]struct{})
-	for _, desc := range info.Files {
-		if isPAR2RARName(desc.Name) {
-			requiredRAR[desc.FileID] = struct{}{}
-		}
-	}
-	matchedRAR := make(map[string]struct{})
-	for _, match := range matches {
-		if isPAR2RARName(match.Desc.Name) {
-			matchedRAR[match.Desc.FileID] = struct{}{}
-		}
-	}
-	fullRARSet := len(requiredRAR) > 0 && len(matchedRAR) == len(requiredRAR)
-	if fullRARSet {
-		for fileID := range requiredRAR {
-			if _, ok := matchedRAR[fileID]; !ok {
-				fullRARSet = false
-				break
+	// fullSet reports whether every file of one archive kind that PAR2
+	// describes was matched to an NZB file; names are applied only then, so
+	// a partial match never yields a gappy volume set.
+	fullSet := func(isKind func(string) bool) bool {
+		required := make(map[string]struct{})
+		for _, desc := range info.Files {
+			if isKind(desc.Name) {
+				required[desc.FileID] = struct{}{}
 			}
 		}
+		matched := make(map[string]struct{})
+		for _, match := range matches {
+			if isKind(match.Desc.Name) {
+				matched[match.Desc.FileID] = struct{}{}
+			}
+		}
+		if len(required) == 0 || len(matched) != len(required) {
+			return false
+		}
+		for fileID := range required {
+			if _, ok := matched[fileID]; !ok {
+				return false
+			}
+		}
+		return true
 	}
+	fullRARSet := fullSet(isPAR2RARName)
+	// 7z sets too: posters such as AndreMor obfuscate the 7z volume's
+	// subject, and the 7z volume finder reads names only, so without the
+	// PAR2 name every such release failed "volume_layout" (measured
+	// 2026-10-17: 54 of 54 old-series grabs in one Sonarr search).
+	fullSevenZipSet := fullSet(isPAR2SevenZipName)
 
 	appliedVideo := 0
 	appliedRAR := 0
@@ -5552,7 +5832,8 @@ func applyPAR2FileMatches(
 			enriched.Files[match.NZBFileIdx].Subject = `"` + match.Desc.Name + `"`
 			exactVideoIndexes[match.NZBFileIdx] = true
 			appliedVideo++
-		case fullRARSet && isPAR2RARName(match.Desc.Name):
+		case fullRARSet && isPAR2RARName(match.Desc.Name),
+			fullSevenZipSet && isPAR2SevenZipName(match.Desc.Name):
 			enriched.Files[match.NZBFileIdx].Subject = `"` + match.Desc.Name + `"`
 			appliedRAR++
 		}
@@ -5620,7 +5901,7 @@ func recoverNZBNamesFromPAR2(
 			log.Info("par2: exact file identity applied",
 				"event", "par2_identity_applied",
 				"video_files", appliedVideos,
-				"rar_parts", appliedRAR,
+				"archive_parts", appliedRAR,
 			)
 			if matchErr != nil {
 				log.Warn("par2: identity scan incomplete after usable exact matches", "provider", name, "error", matchErr)
@@ -6000,6 +6281,7 @@ func rangecacheConfigFromCfg(cfg *config.Config) rangecache.Config {
 	return rangecache.Config{
 		ReadaheadEnabled:     cfg.Cache.ReadaheadEnabled,
 		ReadaheadMaxSegments: cfg.Cache.ReadaheadMaxSegments,
+		ReadaheadMaxBytes:    cfg.Cache.ReadaheadMaxMB << 20,
 		ReadaheadWorkers:     raWorkers,
 		MinBufferSegments:    cfg.Cache.MinBufferSegments,
 		TailEvict:            cfg.Cache.TailEvict,
@@ -7215,4 +7497,21 @@ func restartServerPID1(currentPID int, readlink func(string) (string, error), ki
 		return false, err
 	}
 	return true, nil
+}
+
+// sevenZipUnsupportedReason maps a 7z manifest error that the archive's own
+// structure determines (so no retry or other provider can fix it) to a
+// fixed reason; "" means possibly transient.
+func sevenZipUnsupportedReason(err error) string {
+	switch {
+	case errors.Is(err, archiveparser.ErrCompressed7z):
+		return "compressed"
+	case errors.Is(err, archiveparser.ErrSolid7z):
+		return "solid"
+	case errors.Is(err, archiveparser.ErrEncryptedHeader7z):
+		return "encrypted_header"
+	case errors.Is(err, nntp.ErrNoSevenZipVolumes), errors.Is(err, nntp.ErrAmbiguousSevenZipVolumes):
+		return "volume_layout"
+	}
+	return ""
 }

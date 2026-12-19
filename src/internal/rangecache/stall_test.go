@@ -717,3 +717,121 @@ type failingWriter struct {
 func (f *failingWriter) Header() http.Header       { return f.header }
 func (f *failingWriter) WriteHeader(int)           {}
 func (f *failingWriter) Write([]byte) (int, error) { return 0, errClientGone }
+
+// NEXT #9770: with an unknown bitrate, a dry read-ahead must not declare a
+// stall until the client has been served StallUnknownBitrateMinBytes.
+func TestStallDetector_UnknownBitrateDryNeedsMinDelivered(t *testing.T) {
+	sig := NewStallSignal()
+	d := newStreamStallDetector(3*time.Second, 0, true, sig)
+	d.dryMinBytes = StallUnknownBitrateMinBytes
+	t0 := time.Date(2026, 12, 19, 16, 0, 0, 0, time.UTC)
+
+	// Probe-sized read: 500 KB, then a long dry wait.
+	d.RecordChunk(t0.Add(1*time.Second), 500_000, 1*time.Second, 0, false, false, 0, true)
+	d.BeginWait(t0.Add(1*time.Second), true)
+	if rem := d.TimeUntilStall(t0.Add(2 * time.Second)); rem != 0 {
+		t.Fatalf("TimeUntilStall = %v before min bytes, want 0 (no watchdog)", rem)
+	}
+	if triggered, reason := d.CheckInFlight(t0.Add(10 * time.Second)); triggered {
+		t.Fatalf("stall %q fired after only 500 KB with unknown bitrate", reason)
+	}
+	if triggered, reason := d.RecordChunk(t0.Add(11*time.Second), 500_000, 10*time.Second, 0, false, false, 0, true); triggered {
+		t.Fatalf("stall %q fired on RecordChunk below min bytes", reason)
+	}
+	if sig.Stalled() {
+		t.Fatal("signal stalled below min bytes")
+	}
+
+	// Past the floor, the same dry pattern triggers.
+	d.RecordChunk(t0.Add(12*time.Second), StallUnknownBitrateMinBytes, 1*time.Millisecond, 0, true, false, 3, true)
+	d.BeginWait(t0.Add(12*time.Second), true)
+	triggered, reason := d.CheckInFlight(t0.Add(16 * time.Second))
+	if !triggered || reason != StallReasonReadaheadDry {
+		t.Fatalf("triggered=%v reason=%q after min bytes, want true/%q", triggered, reason, StallReasonReadaheadDry)
+	}
+}
+
+// NEXT #9770: a probe request (WithProbe) never runs stall detection, so a
+// slow source logs no stream_stall_detected, counts no stall and opens no
+// fallback; the same source without WithProbe does stall.
+func TestStreamStall_ProbeRequestSkipsDetection(t *testing.T) {
+	payload := bytes.Repeat([]byte("probe-ab"), 256) // 2048 bytes
+	chunks := [][]byte{payload[0:1024], payload[1024:2048]}
+	var fallbackCalls atomic.Int32
+	newSrc := func(key string) *stallTestSource {
+		return &stallTestSource{
+			key:        key,
+			chunks:     chunks,
+			bitrateBps: 80_000_000,
+			fetchFn: func(ctx context.Context, ref ChunkRef, class FetchClass) ([]byte, error) {
+				// Slow source: 150 ms per chunk, well past the 30 ms window.
+				select {
+				case <-time.After(150 * time.Millisecond):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return append([]byte(nil), chunks[ref.Index]...), nil
+			},
+			fallbackFn: func(ctx context.Context, start, end int64) (VerifiedRangeStream, error) {
+				fallbackCalls.Add(1)
+				return nil, ErrStallFallbackUnavailable
+			},
+		}
+	}
+	run := func(ctx context.Context, key string, logW io.Writer) *Cache {
+		cache := New(Config{
+			ReadaheadEnabled:     true,
+			ReadaheadWorkers:     2,
+			ReadaheadMaxSegments: 4,
+			MinBufferSegments:    1,
+			DiskCachePath:        t.TempDir(),
+			DiskCacheSizeMB:      8,
+			StallWindow:          30 * time.Millisecond,
+		}, slog.New(slog.NewTextHandler(logW, nil)))
+		t.Cleanup(cache.Close)
+		rec := httptest.NewRecorder()
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if err := cache.Stream(ctx, newSrc(key), ModeDisk, int64(len(payload)), rec, "", 1); err != nil {
+			t.Fatalf("%s: Stream error: %v", key, err)
+		}
+		if !bytes.Equal(rec.Body.Bytes(), payload) {
+			t.Fatalf("%s: body mismatch: got %d bytes", key, rec.Body.Len())
+		}
+		return cache
+	}
+
+	var logBuf syncBuffer
+	probe := run(WithProbe(context.Background()), "stall-probe-test", &logBuf)
+	if got := probe.SnapshotMap()["stream_stalls"].(int64); got != 0 {
+		t.Fatalf("stream_stalls = %d on a probe, want 0", got)
+	}
+	if bytes.Contains(logBuf.Bytes(), []byte("stream_stall_detected")) {
+		t.Fatalf("probe logged stream_stall_detected:\n%s", logBuf.Bytes())
+	}
+	if fallbackCalls.Load() != 0 {
+		t.Fatalf("probe opened the stall fallback %d times, want 0", fallbackCalls.Load())
+	}
+
+	control := run(context.Background(), "stall-probe-control", io.Discard)
+	if got := control.SnapshotMap()["stream_stalls"].(int64); got < 1 {
+		t.Fatalf("control stream_stalls = %d, want >= 1", got)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.buf.Bytes()...)
+}

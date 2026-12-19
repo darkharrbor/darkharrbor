@@ -224,7 +224,15 @@ func (s *Server) eligibleTorrents(r *http.Request, torrents []prowlarr.Release, 
 		hash string
 	}
 	cands := make([]tc, 0, len(torrents))
-	seen := make(map[string]bool, len(torrents))
+	seen := make(map[string]int, len(torrents))
+	// Per-hash exclusions are DEBUG; one INFO line per search says how many.
+	blacklistedN := 0
+	defer func() {
+		if blacklistedN > 0 {
+			s.log.Info("selection: excluded blacklisted torrents",
+				"event", "torrent_selection_excluded", "count", blacklistedN)
+		}
+	}()
 	for _, rel := range torrents {
 		h := strings.ToLower(strings.TrimSpace(rel.InfoHash))
 		if h == "" {
@@ -233,10 +241,15 @@ func (s *Server) eligibleTorrents(r *http.Request, torrents []prowlarr.Release, 
 		if h == "" {
 			continue // no hash: cannot cache-check or resolve a grab
 		}
-		if seen[h] {
-			continue // dedup: same torrent returned by multiple Prowlarr indexers
+		if idx, dup := seen[h]; dup {
+			// Same torrent from several indexers: keep the highest seeder
+			// count, since one stale index reporting 0 must not hide it.
+			if idx >= 0 && rel.Seeders != nil && (cands[idx].rel.Seeders == nil || *rel.Seeders > *cands[idx].rel.Seeders) {
+				cands[idx].rel.Seeders = rel.Seeders
+			}
+			continue
 		}
-		seen[h] = true
+		seen[h] = -1 // filtered unless appended below
 		if blacklisted, identity, blErr := isTorrentBlacklisted(r.Context(), s.store, h); blErr != nil {
 			s.log.Warn("selection: torrent blacklist check failed (non-fatal, proceeding)",
 				"event", "torrent_blacklist_check_failed",
@@ -244,7 +257,8 @@ func (s *Server) eligibleTorrents(r *http.Request, torrents []prowlarr.Release, 
 				"error", blErr,
 			)
 		} else if blacklisted {
-			s.log.Info("selection: excluded blacklisted torrent",
+			blacklistedN++
+			s.log.Debug("selection: excluded blacklisted torrent",
 				"event", "torrent_selection_excluded",
 				"source_type", store.SourceTypeTorrent,
 				"info_hash", identity,
@@ -261,6 +275,7 @@ func (s *Server) eligibleTorrents(r *http.Request, torrents []prowlarr.Release, 
 				continue
 			}
 		}
+		seen[h] = len(cands)
 		cands = append(cands, tc{rel, h})
 	}
 
@@ -274,12 +289,27 @@ func (s *Server) eligibleTorrents(r *http.Request, torrents []prowlarr.Release, 
 	}
 
 	items := make([]torznabItem, 0, len(cands))
+	lowSeedN := 0
+	defer func() {
+		if lowSeedN > 0 {
+			s.log.Info("selection: excluded uncached torrents below seeder minimum",
+				"event", "torrent_selection_low_seeders", "count", lowSeedN,
+				"min_seeders", s.cfg.Governor.UncachedMinSeeders)
+		}
+	}()
 	for _, c := range cands {
 		if checkedSet != nil && !checkedSet[c.hash] {
 			continue
 		}
 		isCached := cachedSet != nil && cachedSet[c.hash]
 		if !s.cfg.UncachedTorrentAllowed() && !isCached {
+			continue
+		}
+		// An uncached torrent has to be downloaded from its swarm; with no
+		// seeders it sits in TorBox "checking" holding a slot until the
+		// dead-sentinel grace fails it. Cached ones need no swarm.
+		if cachedSet != nil && !isCached && belowSeederMinimum(c.rel.Seeders, s.cfg.Governor.UncachedMinSeeders) {
+			lowSeedN++
 			continue
 		}
 		if s.isReleaseSuppressed(r.Context(), c.rel.Title, c.rel.Size, suppress.LaneTorrent) {
@@ -327,6 +357,12 @@ func (s *Server) eligibleTorrents(r *http.Request, torrents []prowlarr.Release, 
 		})
 	}
 	return items
+}
+
+// belowSeederMinimum reports whether an indexer-reported seeder count is
+// below min. An unknown count (nil) is not below it; min <= 0 disables.
+func belowSeederMinimum(seeders *int, min int) bool {
+	return min > 0 && seeders != nil && *seeders < min
 }
 
 func tagUncachedTitle(title string) string {
@@ -382,17 +418,40 @@ var (
 
 	// singleSeasonRe captures the first Sxx token from a title.
 	singleSeasonRe = regexp.MustCompile(`(?i)S(\d{1,2})`)
+
+	// boundedSeasonRe is an Sxx token standing alone or before Exx, so audio
+	// tags like DTS5.1 are not read as a season.
+	boundedSeasonRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])s(\d{1,2})(?:e\d|[^a-z0-9]|$)`)
+	// crossSeasonRe is the 10x08 episode form, also 9x26x27 multi-episode.
+	crossSeasonRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(\d{1,2})x\d{2,3}(?:x\d{2,3})*(?:[^a-z0-9]|$)`)
+	// wordSeasonRe is "Season 6" / "Seasons 1-3"; group 1 is the plural
+	// marker, group 3 a range or list continuation.
+	wordSeasonRe = regexp.MustCompile(`(?i)(?:^|[^a-z])season(s?)[ ._-]*(\d{1,2})([ ._]*(?:-|to|&|and|,)[ ._]*\d{1,2})?`)
 )
 
 // extractSingleSeason returns the season number from the first Sxx token
 // in the title, or 0 if none found.
+//
+// It also reads the 10x08 and "Season 6" forms, which the season filter
+// previously let through for any requested season (measured: a season 9
+// search offered Season 1, 2, 6, 7 packs and a 10x08 episode). A word form
+// naming several seasons ("Seasons 1-3", "Season 1 & 2") returns 0 so the
+// pack is kept rather than wrongly dropped.
 func extractSingleSeason(title string) int {
-	m := singleSeasonRe.FindStringSubmatch(title)
-	if len(m) < 2 {
-		return 0
+	for _, re := range []*regexp.Regexp{boundedSeasonRe, crossSeasonRe} {
+		if m := re.FindStringSubmatch(title); len(m) >= 2 {
+			n, _ := strconv.Atoi(m[1])
+			return n
+		}
 	}
-	n, _ := strconv.Atoi(m[1])
-	return n
+	if m := wordSeasonRe.FindStringSubmatch(title); len(m) >= 4 {
+		if m[1] != "" || m[3] != "" {
+			return 0
+		}
+		n, _ := strconv.Atoi(m[2])
+		return n
+	}
+	return 0
 }
 
 // seriesReleaseMatchesQuery rejects a season-bearing release when its title
