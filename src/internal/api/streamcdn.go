@@ -44,6 +44,7 @@ import (
 	"github.com/darkharrbor/darkharrbor/internal/httpstream"
 	"github.com/darkharrbor/darkharrbor/internal/ladder"
 	"github.com/darkharrbor/darkharrbor/internal/outcome"
+	"github.com/darkharrbor/darkharrbor/internal/provider"
 	"github.com/darkharrbor/darkharrbor/internal/rangecache"
 	"github.com/darkharrbor/darkharrbor/internal/store"
 	"github.com/darkharrbor/darkharrbor/internal/torrentmeta"
@@ -286,7 +287,7 @@ func initCDNSource(ctx context.Context, cdnURL string, windowBytes int64, rereso
 
 	status, total, contentType, err := probe(cdnURL)
 	if err != nil {
-		return nil, 0, "", false, err
+		return nil, 0, "", false, provider.MarkRetryable(err)
 	}
 	// An expired or rate-limited probe gets one fresh URL. This initialization
 	// retry is separate from Fetch's per-incident reresolve allowance.
@@ -296,7 +297,11 @@ func initCDNSource(ctx context.Context, cdnURL string, windowBytes int64, rereso
 		}
 		newURL, rerr := reresolve(ctx)
 		if rerr != nil {
-			return nil, 0, "", false, fmt.Errorf("cdn source: probe reresolve failed: %w", rerr)
+			err := fmt.Errorf("cdn source: probe reresolve failed: %w", rerr)
+			if errors.Is(rerr, context.DeadlineExceeded) {
+				err = provider.MarkRetryable(err)
+			}
+			return nil, 0, "", false, err
 		}
 		if newURL == "" {
 			return nil, 0, "", false, fmt.Errorf("cdn source: probe reresolve returned empty URL")
@@ -304,10 +309,14 @@ func initCDNSource(ctx context.Context, cdnURL string, windowBytes int64, rereso
 		src.url = newURL
 		status, total, contentType, err = probe(newURL)
 		if err != nil {
-			return nil, 0, "", false, err
+			return nil, 0, "", false, provider.MarkRetryable(err)
 		}
 		if cdnRefreshStatus(status) {
-			return nil, 0, "", false, fmt.Errorf("cdn source: capability probe status %d after reresolve", status)
+			err := fmt.Errorf("cdn source: capability probe status %d after reresolve", status)
+			if status == http.StatusTooManyRequests {
+				err = provider.MarkRetryable(err)
+			}
+			return nil, 0, "", false, err
 		}
 	}
 	// A range-capable origin answers a single-byte range with 206 and a valid
@@ -316,6 +325,8 @@ func initCDNSource(ctx context.Context, cdnURL string, windowBytes int64, rereso
 		return src, 0, contentType, false, nil
 	}
 	if status != http.StatusPartialContent {
+		// Deliberately not retryable, 5xx included: the grab-time preflight
+		// contract (TS-3.1) treats a non-206 answer as a broken cached file.
 		return nil, 0, "", false, fmt.Errorf("cdn source: unexpected capability probe status %d", status)
 	}
 	src.total = total
@@ -1069,11 +1080,66 @@ func (s *Server) streamViaCache(w http.ResponseWriter, r *http.Request, item *st
 		total = cachedTotal
 		contentType = cachedContentType
 	} else {
+		// PERF-4: this exact URL was unreachable moments ago and nothing has
+		// re-resolved it since (a repair or re-resolve produces a different
+		// URL, and therefore a different key). Re-dialling it buys the same
+		// 503 for another full connect timeout, once per range request.
+		if s.originRecentlyUnreachable(cdnURL) {
+			s.log.Info("stream: origin unreachable within ttl, failing fast",
+				"item_id", itemID, "file_id", fileID)
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return true
+		}
+		if s.cdnBreaker.Open() {
+			// Provider-wide connect failure: no dial, no per-item repair.
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return true
+		}
 		var ranged bool
 		var err error
+		// The bytes=0-0 capability probe is a CDN connection like any chunk
+		// fetch; it used to run outside the governor, one per stream start.
+		var probeLease *accountgov.Lease
+		if s.torrentGov != nil {
+			var lerr error
+			probeLease, lerr = s.torrentGov.Acquire(ctx, TorrentCDNGovOp, streamPriority(r), itemID)
+			if lerr != nil {
+				http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+				return true
+			}
+		}
 		src, total, contentType, ranged, err = initCDNSource(ctx, cdnURL, windowBytes, reresolve)
+		if probeLease != nil {
+			probeLease.Release()
+		}
+		if err == nil {
+			s.cdnBreaker.NoteSuccess()
+		} else if ctx.Err() == nil && httpstream.IsConnectLevel(err) && s.cdnBreaker.NoteConnectFailure(cdnURL) {
+			s.log.Warn("stream: torrent CDN unreachable across hosts; pausing CDN attempts",
+				"pause", cdnBreakerOpenFor.String())
+		}
 		if err != nil {
-			s.log.Warn("stream: cdn cache probe failed, falling back to passthrough", "error", httpstream.Sanitize(err))
+			// PERF-4: the passthrough below is worth running only when it
+			// would do something different. initCDNSource re-resolves for a
+			// refresh-worthy STATUS but returns a transport error untouched,
+			// leaving the resolve cache unchanged -- so after an unreachable
+			// origin the caller's own "capability probing may have
+			// reresolved" lookup hands the passthrough back the identical
+			// URL, which pays the identical connect timeout for the
+			// identical failure. Two serial 10s TLS handshake timeouts was
+			// the measured shape of every dead-link play on this deployment:
+			// 20.1s to a 503 the first 10s had already determined.
+			//
+			// Skip it only when both halves of that hold -- the origin was
+			// never reached, and the URL really is the one just failed on --
+			// so a status-level failure, a range-incapable origin, and a
+			// genuinely re-resolved URL all keep the existing second attempt.
+			skipPassthrough := ctx.Err() == nil &&
+				httpstream.IsConnectLevel(err) &&
+				s.passthroughWouldReuseURL(itemID, fileID, cdnURL)
+			s.log.Warn("stream: cdn cache probe failed",
+				"error", httpstream.Sanitize(err),
+				"passthrough_skipped", skipPassthrough)
 			// TS-4.1: this is the OTHER real "stream-time" broken/removed
 			// detection trigger the frozen T5 decision names, distinct from
 			// the mid-stream Stream() error path below -- a fresh playback
@@ -1083,15 +1149,28 @@ func (s *Server) streamViaCache(w http.ResponseWriter, r *http.Request, item *st
 			// died) than an already-successfully-streaming session breaking
 			// mid-play. Same non-client-cancelled + real-playback gating as
 			// the mid-stream trigger below.
-			if ctx.Err() == nil && altCandidates != nil {
+			if ctx.Err() == nil && altCandidates != nil && !s.cdnBreaker.Open() {
 				s.TriggerRepairAsync(item)
 				// TS-5.1: the same genuine non-client-cancelled real-
 				// playback failure signal TS-4.1 already established is
 				// exactly a negative own-traffic hash observation.
 				s.recordStreamAvailability(ctx, item, false)
 			}
+			if skipPassthrough {
+				// Same status the passthrough would have produced, ~10s
+				// sooner. Returning true means "the response is written",
+				// not "the stream succeeded"; the caller's egress meter is
+				// already guarded on bytes actually written.
+				s.noteOriginUnreachable(cdnURL)
+				http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+				return true
+			}
 			return false
 		}
+		// The origin answered, so forget any stale unreachable entry for it
+		// (only reachable via an expired TTL, but cheap insurance that a
+		// recovered origin is never held down by history).
+		s.clearOriginUnreachable(cdnURL)
 		capable := ranged
 		cacheTotal := total
 		if cacheTotal <= 0 {
@@ -1140,7 +1219,7 @@ func (s *Server) streamViaCache(w http.ResponseWriter, r *http.Request, item *st
 	// fetch exactly as unleased as before this row.
 	src.gov = s.torrentGov
 	src.govOp = TorrentCDNGovOp
-	src.priority = accountgov.PriorityPlayback
+	src.priority = streamPriority(r)
 	src.session = itemID
 	// TS-2.1: rung-accounting logs use the server's own structured logger.
 	src.log = s.log
@@ -1175,7 +1254,11 @@ func (s *Server) streamViaCache(w http.ResponseWriter, r *http.Request, item *st
 	}
 	if err := s.streamCache.Stream(ctx, src, mode, total, w, r.Header.Get("Range"), minBuf); err != nil { // HARRBOR_STREAM_MIN_BUFFER_SEGMENTS (default 2)
 		// Bytes may already be in flight; status is committed. Log only.
-		s.log.Warn("stream: cdn cache stream error", "error", httpstream.Sanitize(err))
+		if clientGone(ctx, err) {
+			s.log.Debug("stream: cdn cache stream ended by client", "error", httpstream.Sanitize(err))
+		} else {
+			s.log.Warn("stream: cdn cache stream error", "error", httpstream.Sanitize(err))
+		}
 		// TS-4.1: a genuine (non-client-cancelled) terminal fetch failure on
 		// a real-playback stream (altCandidates is non-nil only at this real
 		// playback call site, never for prewarm/RAR/ZIP — the same signal

@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -58,6 +59,19 @@ type StrmWriter struct {
 	blobSink     StrmBlobSink
 	dataRoot     string
 	sidecars     *sidecar.Registry
+	// ownerLive reports whether the item that owns an existing finalDir is
+	// still live. nil keeps the strict A-B14 behaviour (never adopt).
+	ownerLive func(ctx context.Context, itemID string) (bool, error)
+}
+
+// SetOwnerLiveProbe lets Write reclaim a finalDir whose owning item is
+// terminal (removed/failed) or no longer exists. Without it, a re-grab of
+// the same release under a new item id was refused forever with
+// "finalDir collision" while the folder only held the dead item's .strm
+// files (2026-10-17: 53 items / 7 SpongeBob pack folders, all owned by
+// items in state "removed").
+func (w *StrmWriter) SetOwnerLiveProbe(fn func(ctx context.Context, itemID string) (bool, error)) {
+	w.ownerLive = fn
 }
 
 func NewStrmWriter(strmRoot, stagingRoot string) *StrmWriter {
@@ -177,6 +191,16 @@ func VerifyStreamToken(secret, itemID, fileID, token string) bool {
 
 // CleanStaging removes any leftover staging directories from a previous
 // run (e.g. crash recovery). Called once at startup before any writes.
+// StreamURL returns the signed /stream/{item}/{file} URL the stream route
+// serves, the same form Write produces for torrent files.
+func (w *StrmWriter) StreamURL(baseProxyURL, itemID, fileID string) string {
+	base := strings.TrimRight(baseProxyURL, "/") + "/stream/" + itemID + "/" + fileID
+	if w.streamSecret == "" {
+		return base
+	}
+	return base + "?tok=" + GenerateStreamToken(w.streamSecret, itemID, fileID)
+}
+
 func (w *StrmWriter) CleanStaging() error {
 	entries, err := os.ReadDir(w.stagingRoot)
 	if err != nil {
@@ -326,6 +350,13 @@ func (w *StrmWriter) Write(ctx context.Context, item *store.Item, files []provid
 		videoTM = tmMatch
 	}
 
+	// A release titled for one season (or one episode) can carry a whole
+	// series: measured 2026-10-17, "How I Met Your Mother S06 ..." held 208
+	// episodes across S01-S09. Writing all of them left the arr importing the
+	// titled season and parking the rest as "not found in the grabbed
+	// release" forever (the long-stuck SpongeBob queue had the same shape).
+	video, videoTM = scopeVideoToReleaseTitle(item.DisplayName, video, videoTM)
+
 	categoryDir, err := safeJoinUnder(w.strmRoot, item.Category)
 	if err != nil {
 		return "", fmt.Errorf("output: invalid category %q for item %s: %w", item.Category, item.ID, err)
@@ -455,10 +486,24 @@ func (w *StrmWriter) Write(ctx context.Context, item *store.Item, files []provid
 			// means two items share the same sanitized DisplayName (collision)
 			// and silently adopting the directory would cross-wire stream URLs.
 			if err := verifyFinalDirOwnership(finalDir, item.ID); err != nil {
+				var coll *finalDirCollisionError
+				if !errors.As(err, &coll) || !w.ownerIsDead(ctx, coll.owner) {
+					_ = os.RemoveAll(stagingDir)
+					return "", err
+				}
+				// The folder belongs to a dead item: replace it with this
+				// item's freshly staged copy.
+				if rmErr := os.RemoveAll(finalDir); rmErr != nil {
+					_ = os.RemoveAll(stagingDir)
+					return "", fmt.Errorf("output: reclaim stale finalDir %s: %w", finalDir, rmErr)
+				}
+				if rnErr := os.Rename(stagingDir, finalDir); rnErr != nil {
+					_ = os.RemoveAll(stagingDir)
+					return "", fmt.Errorf("output: rename staging to reclaimed final %s: %w", finalDir, rnErr)
+				}
+			} else {
 				_ = os.RemoveAll(stagingDir)
-				return "", err
 			}
-			_ = os.RemoveAll(stagingDir)
 		} else if err := os.Rename(stagingDir, finalDir); err != nil {
 			_ = os.RemoveAll(stagingDir)
 			return "", fmt.Errorf("output: rename staging to final %s: %w", finalDir, err)
@@ -964,7 +1009,7 @@ func verifyFinalDirOwnership(dir, itemID string) error {
 		if strings.Contains(string(data), marker) {
 			return nil // confirmed this item's directory
 		}
-		return fmt.Errorf("output: finalDir collision: %s exists but belongs to a different item (expected marker %q)", dir, marker)
+		return &finalDirCollisionError{dir: dir, marker: marker, owner: streamOwnerID(string(data))}
 	}
 	// No .strm files found yet — treat as ours (empty dir from a prior partial publish).
 	return nil
@@ -1016,3 +1061,174 @@ func SeasonFromName(name string) int {
 
 // seasonCapturePattern captures the season digits of a standard SxxExx token.
 var seasonCapturePattern = regexp.MustCompile(`(?i)[Ss](\d{1,2})[Ee]\d{1,2}`)
+
+// finalDirCollisionError is returned when finalDir holds another item's
+// .strm files. owner is that item's id when it can be read from the URL.
+type finalDirCollisionError struct {
+	dir, marker, owner string
+}
+
+func (e *finalDirCollisionError) Error() string {
+	return fmt.Sprintf("output: finalDir collision: %s exists but belongs to a different item (expected marker %q)", e.dir, e.marker)
+}
+
+// streamOwnerID extracts the item id from a ".../stream/<id>/..." URL.
+func streamOwnerID(content string) string {
+	_, rest, ok := strings.Cut(content, "/stream/")
+	if !ok {
+		return ""
+	}
+	id, _, ok := strings.Cut(rest, "/")
+	if !ok || id == "" {
+		return ""
+	}
+	return id
+}
+
+// ownerIsDead is true only when the probe positively reports the owner as
+// not live. Unknown owner, no probe, or a probe error all keep the folder.
+func (w *StrmWriter) ownerIsDead(ctx context.Context, owner string) bool {
+	if w.ownerLive == nil || owner == "" {
+		return false
+	}
+	live, err := w.ownerLive(ctx, owner)
+	return err == nil && !live
+}
+
+var (
+	// S06, S06E05, S06E05E06, S06E05-E07 (title or file name)
+	reSeasonEp = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])s(\d{1,2})(?:[ ._-]?e(\d{1,3})(?:(?:-?e|-)(\d{1,3}))?)?(?:[^a-z0-9]|$)`)
+	// 6x05 (file names)
+	reNxNN = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(\d{1,2})x(\d{2,3})(?:[^a-z0-9]|$)`)
+	// "Season 6"
+	reSeasonWord = regexp.MustCompile(`(?i)\bseason[ ._-]?(\d{1,2})\b`)
+	// S01-S09, S01-09, Seasons 1-9, Complete Series
+	reMultiSeason = regexp.MustCompile(`(?i)\bs\d{1,2}[ ._]?-[ ._]?s?\d{1,2}\b|\bseasons?[ ._-]?\d{1,2}[ ._]?-[ ._]?\d{1,2}\b|\bcomplete\b|\bcollection\b`)
+)
+
+type releaseScope struct {
+	season          int // 0 = unknown
+	epFirst, epLast int // 0 = whole season
+}
+
+// releaseScopeFromTitle returns the single season (and episode range) a
+// release title names, or ok=false when it names none or several seasons.
+func releaseScopeFromTitle(title string) (releaseScope, bool) {
+	if reMultiSeason.MatchString(title) {
+		return releaseScope{}, false
+	}
+	seasons := map[int]bool{}
+	var sc releaseScope
+	for _, m := range reSeasonEp.FindAllStringSubmatch(title, -1) {
+		n, _ := strconv.Atoi(m[1])
+		seasons[n] = true
+		sc.season = n
+		if m[2] != "" {
+			sc.epFirst, _ = strconv.Atoi(m[2])
+			sc.epLast = sc.epFirst
+			if m[3] != "" {
+				sc.epLast, _ = strconv.Atoi(m[3])
+			}
+		}
+	}
+	if len(seasons) == 0 {
+		if m := reSeasonWord.FindStringSubmatch(title); m != nil {
+			n, _ := strconv.Atoi(m[1])
+			seasons[n] = true
+			sc.season = n
+		}
+	}
+	if len(seasons) != 1 || sc.season == 0 {
+		return releaseScope{}, false
+	}
+	if sc.epLast < sc.epFirst {
+		sc.epLast = sc.epFirst
+	}
+	return sc, true
+}
+
+// fileSeasonEp parses a file name's season/episode; ok=false if absent.
+func fileSeasonEp(name string) (season, ep int, ok bool) {
+	base := path.Base(strings.ReplaceAll(name, "\\", "/"))
+	if m := reSeasonEp.FindStringSubmatch(base); m != nil && m[2] != "" {
+		season, _ = strconv.Atoi(m[1])
+		ep, _ = strconv.Atoi(m[2])
+		return season, ep, true
+	}
+	if m := reNxNN.FindStringSubmatch(base); m != nil {
+		season, _ = strconv.Atoi(m[1])
+		ep, _ = strconv.Atoi(m[2])
+		return season, ep, true
+	}
+	return 0, 0, false
+}
+
+// ReleaseScopeKeep applies scopeVideoToReleaseTitle's rule to a list of file
+// names without reordering them: keep[i] is false for a file whose name puts
+// it outside the single season/episode range the release title names. The
+// NZB writer addresses files by position, so it skips rather than removes.
+// All true when the title has no single-season scope, fewer than two names
+// are given, nothing would be dropped, or nothing would remain.
+func ReleaseScopeKeep(title string, names []string) []bool {
+	keep := make([]bool, len(names))
+	for i := range keep {
+		keep[i] = true
+	}
+	if len(names) < 2 {
+		return keep
+	}
+	sc, ok := releaseScopeFromTitle(title)
+	if !ok {
+		return keep
+	}
+	dropped := 0
+	for i, name := range names {
+		s, e, parsed := fileSeasonEp(name)
+		if parsed && (s != sc.season || (sc.epFirst > 0 && (e < sc.epFirst || e > sc.epLast))) {
+			keep[i] = false
+			dropped++
+		}
+	}
+	if dropped == 0 || dropped == len(names) {
+		for i := range keep {
+			keep[i] = true
+		}
+	}
+	return keep
+}
+
+// scopeVideoToReleaseTitle drops video files whose names place them outside
+// the single season/episode range the release title names. Files without a
+// parseable season/episode are kept; if nothing would remain, or the title
+// is multi-season or unparseable, the input is returned unchanged.
+func scopeVideoToReleaseTitle(title string, video []provider.CachedFile, tm []*torrentmeta.FileEntry) ([]provider.CachedFile, []*torrentmeta.FileEntry) {
+	if len(video) < 2 || len(tm) != len(video) {
+		return video, tm // callers index tm in lockstep with video
+	}
+	sc, ok := releaseScopeFromTitle(title)
+	if !ok {
+		return video, tm
+	}
+	keepV := make([]provider.CachedFile, 0, len(video))
+	keepT := make([]*torrentmeta.FileEntry, 0, len(video))
+	dropped := 0
+	for i, f := range video {
+		name := f.Name
+		if tm[i] != nil && tm[i].Path != "" {
+			name = tm[i].Path
+		} else if f.RelativePath != "" {
+			name = f.RelativePath
+		}
+		s, e, parsed := fileSeasonEp(name)
+		if parsed && (s != sc.season || (sc.epFirst > 0 && (e < sc.epFirst || e > sc.epLast))) {
+			dropped++
+			continue
+		}
+		keepV = append(keepV, f)
+		keepT = append(keepT, tm[i])
+	}
+	if dropped == 0 || len(keepV) == 0 {
+		return video, tm
+	}
+	return keepV, keepT
+}
