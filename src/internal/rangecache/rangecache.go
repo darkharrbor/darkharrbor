@@ -802,7 +802,15 @@ func (c *Cache) stream(
 	if bitrateBps <= 0 {
 		bitrateBps = StreamBitrateFromContext(ctx)
 	}
-	detector := newStreamStallDetector(c.cfg.StallWindow, bitrateBps, raActive && sess != nil, stall)
+	// Probe reads (ffprobe via the relay, library scans) are not playback:
+	// no stall detection, so no WARN and no widen to the ceiling (NEXT #9770).
+	var detector *streamStallDetector
+	if !isProbe(ctx) {
+		detector = newStreamStallDetector(c.cfg.StallWindow, bitrateBps, raActive && sess != nil, stall)
+		if detector != nil && bitrateBps <= 0 {
+			detector.dryMinBytes = StallUnknownBitrateMinBytes
+		}
+	}
 	onStall := func(reason string) {
 		c.streamStalls.Add(1)
 		c.log.Warn("rangecache: stream stall detected, engaging failover",
