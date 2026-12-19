@@ -1745,6 +1745,26 @@ Use the indexer IDs and confirmed subscription limits in
 `source_search_budgets` table exposes `source_id`, UTC `day`, `searches`,
 `failures`, and `next_allowed` (Unix milliseconds).
 
+Music and book acquisition uses `POST /api/v1/music/materialize`, with the
+same authentication as the qBittorrent API. Supply an application release ID
+(`id`), `kind` (`album`, `audiobook`, or `ebook`), and exactly one source:
+`nzb_token` from the Torznab enclosure, `info_hash` from a cached torrent
+result, or `youtube_url` (a video ID or HTTPS YouTube video URL).
+For audio, `tracks` must contain every expected track with `artist`, `title`,
+`duration_seconds`, optional `album`, optional relative `name`, and optional
+`acoustid_fingerprint` (the expected Chromaprint fingerprint). The endpoint
+returns HTTP 201 and a JSON `path` under the data root's `music/<id>` directory
+only after verification. Existing release IDs are rejected. Files are staged
+privately, archive audio/book contents are extracted, and only verified media
+and cover images are published. Allow up to 30 minutes for acquisition.
+
+`GET /api/v1/music/youtube/search?q=...` returns up to three candidate videos
+with `id`, `title`, `channel`, and `duration`. Search and download share the
+unsigned yt-dlp pacing gate. A 429 pauses the source for an hour. The catalog
+app should choose a matching candidate before requesting materialization.
+The container includes yt-dlp, its local EJS solver, Node, ffmpeg, Chromaprint
+and 7zip. The music library is real files under the existing data mount.
+
 **Topology:** register DarkHarrbor as `Torznab` at `/torznab/torrent-only` and
 `Newznab` at `/torznab/usenet-only` in each arr (not a single combined feed —
 see the protocol-lock requirement in README). Set Prowlarr app-sync to

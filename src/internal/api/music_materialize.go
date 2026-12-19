@@ -75,6 +75,11 @@ func (s *Server) handleMusicMaterialize(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	path, err := materialize.Publish(ctx, filepath.Join(s.cfg.Data.Root, "music"), req.Request, fetch, materialize.ProbeAudio)
+	if errors.Is(err, ytdlp.ErrRateLimited) || errors.Is(err, ytdlp.ErrPaused) {
+		w.Header().Set("Retry-After", "3600")
+		http.Error(w, "YouTube source paused", http.StatusTooManyRequests)
+		return
+	}
 	if err != nil {
 		// Provider URLs and credentials may be embedded in upstream errors.
 		s.log.Warn("music materialization failed", "release_id", req.ID)
