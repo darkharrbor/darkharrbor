@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Tests for scripts/lab-deploy.sh (NEXT #9780) against throwaway git repos and a stub `docker`.
+# Run: bash scripts/lab-deploy_test.sh   (needs bash and git; uses TMPDIR for scratch files)
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+script=$here/lab-deploy.sh
+root=$(mktemp -d "${TMPDIR:-/tmp}/lab-deploy-test.XXXXXX")
+trap 'rm -rf -- "$root"' EXIT
+fails=0
+
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+export DH_DEPLOY_HEALTH_TIMEOUT=2 DH_DEPLOY_HEALTH_POLL=1
+
+# Stub docker: logs every call; health status comes from $STUB_HEALTH.
+mkdir -p "$root/bin"
+cat >"$root/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+echo "docker $*" >>"$STUB_LOG"
+case "$1" in
+    inspect) echo "${STUB_HEALTH:-healthy}" ;;
+    build) [ "${STUB_BUILD_FAIL:-0}" = 1 ] && exit 1 ;;
+esac
+exit 0
+EOF
+chmod +x "$root/bin/docker"
+export PATH="$root/bin:$PATH"
+
+# setup <name> (run as live=$(setup name); export STUB_LOG=$live/../docker.log): bare origin with two commits on main; live clone on branch "release" at the first
+# commit, with local main also at the first commit (behind origin/main).
+setup() {
+    local d=$root/$1
+    git init -q --bare -b main "$d/origin.git"
+    git clone -q "$d/origin.git" "$d/seed" 2>/dev/null
+    (cd "$d/seed" && echo one >f && git add f && git commit -qm one && git push -q origin HEAD:main)
+    git clone -q "$d/origin.git" "$d/live"
+    (cd "$d/seed" && echo two >f && git commit -qam two && git push -q origin HEAD:main)
+    (cd "$d/live" && git checkout -q -b release)
+    : >"$d/docker.log"
+    echo "$d/live"
+}
+
+check() { # check <description> <condition...>
+    local what=$1
+    shift
+    if "$@"; then echo "ok   $what"; else echo "FAIL $what"; fails=$((fails + 1)); fi
+}
+
+# 1. Happy path: switches to main tracking origin/main, rebuilds, compose up, prints the marker.
+live=$(setup happy)
+export STUB_LOG=$live/../docker.log
+out=$(cd "$live" && bash "$script" 2>&1)
+rc=$?
+head=$(git -C "$live" rev-parse HEAD)
+check "happy: exit 0" [ "$rc" = 0 ]
+check "happy: on main" [ "$(git -C "$live" symbolic-ref --short HEAD)" = main ]
+check "happy: at origin/main" [ "$head" = "$(git -C "$live/../origin.git" rev-parse main)" ]
+check "happy: tracks origin/main" [ "$(git -C "$live" rev-parse --abbrev-ref main@{upstream})" = origin/main ]
+check "happy: release branch kept" git -C "$live" show-ref -q --verify refs/heads/release
+check "happy: marker line" grep -qx "DARKHARRBOR DEPLOYED $head" <<<"$out"
+check "happy: keeps rollback image" grep -q "docker image tag darkharrbor:latest darkharrbor:pre-deploy" "$STUB_LOG"
+check "happy: builds target" grep -q "docker build --quiet --target darkharrbor -t darkharrbor:latest ." "$STUB_LOG"
+check "happy: compose up --no-build" grep -q "docker compose up -d --no-build" "$STUB_LOG"
+
+# 2. Modified tracked file: refuses before touching git refs or docker.
+live=$(setup dirty)
+export STUB_LOG=$live/../docker.log
+echo local-edit >"$live/f"
+out=$(cd "$live" && bash "$script" 2>&1)
+rc=$?
+check "dirty: exit non-zero" [ "$rc" != 0 ]
+check "dirty: still on release" [ "$(git -C "$live" symbolic-ref --short HEAD)" = release ]
+check "dirty: edit kept" [ "$(cat "$live/f")" = local-edit ]
+check "dirty: no docker calls" [ ! -s "$STUB_LOG" ]
+check "dirty: no marker" bash -c '! grep -q "DARKHARRBOR DEPLOYED" <<<"$1"' _ "$out"
+
+# 3. Local main ahead of origin/main: refuses, local commit survives.
+live=$(setup ahead)
+export STUB_LOG=$live/../docker.log
+(cd "$live" && git checkout -q main && echo mine >g && git add g && git commit -qm mine && git checkout -q release)
+mine=$(git -C "$live" rev-parse main)
+out=$(cd "$live" && bash "$script" 2>&1)
+rc=$?
+check "ahead: exit non-zero" [ "$rc" != 0 ]
+check "ahead: local main unchanged" [ "$(git -C "$live" rev-parse main)" = "$mine" ]
+check "ahead: no docker calls" [ ! -s "$STUB_LOG" ]
+check "ahead: says why" grep -q "local main has commits origin/main lacks" <<<"$out"
+
+# 4. Container never turns healthy: restores the previous image, fails, no marker.
+live=$(setup unhealthy)
+export STUB_LOG=$live/../docker.log
+out=$(cd "$live" && STUB_HEALTH=unhealthy bash "$script" 2>&1)
+rc=$?
+check "unhealthy: exit non-zero" [ "$rc" != 0 ]
+check "unhealthy: restores previous image" grep -q "docker image tag darkharrbor:pre-deploy darkharrbor:latest" "$STUB_LOG"
+check "unhealthy: compose up twice" [ "$(grep -c 'docker compose up -d --no-build' "$STUB_LOG")" = 2 ]
+check "unhealthy: no marker" bash -c '! grep -q "DARKHARRBOR DEPLOYED" <<<"$1"' _ "$out"
+
+# 5. Build failure: no compose up, no marker.
+live=$(setup buildfail)
+export STUB_LOG=$live/../docker.log
+out=$(cd "$live" && STUB_BUILD_FAIL=1 bash "$script" 2>&1)
+rc=$?
+check "buildfail: exit non-zero" [ "$rc" != 0 ]
+check "buildfail: no compose up" bash -c '! grep -q "docker compose" "$1"' _ "$STUB_LOG"
+check "buildfail: no marker" bash -c '! grep -q "DARKHARRBOR DEPLOYED" <<<"$1"' _ "$out"
+
+echo "fails=$fails"
+[ "$fails" = 0 ]

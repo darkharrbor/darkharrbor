@@ -19,3 +19,16 @@ timeout_secs = 1200
 name = "go test"
 argv = ["/bin/sh", "-c", "cd src && go test ./... > /tmp/out 2>&1; s=$?; grep -E '^(--- FAIL|FAIL|panic)' /tmp/out | head -40; echo \"ok=$(grep -c '^ok' /tmp/out) fail=$(grep -c '^FAIL' /tmp/out)\"; exit $s"]
 timeout_secs = 1200
+
+[[checks]]
+name = "lab-deploy script test"
+argv = ["/bin/bash", "-c", "TMPDIR=/tmp bash scripts/lab-deploy_test.sh"]
+timeout_secs = 120
+
+# NEXT #9780: merges deploy themselves. The queue runs this script from the merge commit with the
+# live checkout as its working directory: it moves the checkout to main at origin/main, rebuilds
+# darkharrbor:latest, runs `docker compose up -d --no-build` and waits for the healthcheck,
+# restoring the previous image if the container does not turn healthy.
+[deploy]
+script = "scripts/lab-deploy.sh"
+success_marker = "DARKHARRBOR DEPLOYED "
