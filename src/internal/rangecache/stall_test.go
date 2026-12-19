@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -446,5 +447,79 @@ func TestStallDetector_BlockedClientWriteNeverCountsAsDry(t *testing.T) {
 	}
 	if !fired {
 		t.Fatal("a genuinely dry upstream must still trigger")
+	}
+}
+
+// REVIEW #8884 finding 2: an indexed disk chunk whose file vanished (e.g. a
+// concurrent eviction) must not take the unraced fast path: with a hung
+// upstream, the verified cross-lane fallback still has to win.
+func TestStreamStall_MissingDiskFileStillRacesFallback(t *testing.T) {
+	payload := bytes.Repeat([]byte("disk-miss-xlane-"), 128) // 2048 bytes
+	chunks := [][]byte{payload[0:1024], payload[1024:2048]}
+
+	var hang atomic.Bool
+	var fallbackOpened atomic.Int32
+	src := &stallTestSource{
+		key:        "stall-missing-disk-file",
+		chunks:     chunks,
+		bitrateBps: 80_000_000,
+		fetchFn: func(ctx context.Context, ref ChunkRef, class FetchClass) ([]byte, error) {
+			if hang.Load() {
+				<-ctx.Done() // single hung NNTP provider
+				return nil, ctx.Err()
+			}
+			return append([]byte(nil), chunks[ref.Index]...), nil
+		},
+		fallbackFn: func(ctx context.Context, start, end int64) (VerifiedRangeStream, error) {
+			fallbackOpened.Add(1)
+			return &sliceRangeStream{data: payload[start : end+1]}, nil
+		},
+	}
+
+	cache := New(Config{
+		ReadaheadEnabled: false,
+		DiskCachePath:    t.TempDir(),
+		DiskCacheSizeMB:  8,
+		StallWindow:      60 * time.Millisecond,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer cache.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	// Warm the disk index, then remove the chunk files behind its back.
+	if err := cache.Stream(ctx, src, ModeDisk, int64(len(payload)), httptest.NewRecorder(), "", 1); err != nil {
+		t.Fatalf("warm Stream: %v", err)
+	}
+	var paths []string
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		paths = paths[:0]
+		cache.mu.Lock()
+		for _, e := range cache.diskEntries {
+			paths = append(paths, e.path)
+		}
+		cache.mu.Unlock()
+		if len(paths) == len(chunks) {
+			break
+		}
+	}
+	if len(paths) != len(chunks) {
+		t.Fatalf("disk entries = %d, want %d", len(paths), len(chunks))
+	}
+	for _, p := range paths {
+		if err := os.Remove(p); err != nil {
+			t.Fatalf("remove %s: %v", p, err)
+		}
+	}
+
+	hang.Store(true)
+	rec := httptest.NewRecorder()
+	if err := cache.Stream(ctx, src, ModeDisk, int64(len(payload)), rec, "", 1); err != nil {
+		t.Fatalf("Stream error: %v (fallback opened %d)", err, fallbackOpened.Load())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload) {
+		t.Fatalf("body mismatch: got %d bytes, want %d", rec.Body.Len(), len(payload))
+	}
+	if fallbackOpened.Load() != 1 {
+		t.Fatalf("fallbackOpened = %d, want 1", fallbackOpened.Load())
 	}
 }

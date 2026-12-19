@@ -1151,21 +1151,11 @@ func (c *Cache) getChunk(ctx context.Context, src ChunkSource, mode Mode, ref Ch
 	return data, err
 }
 
-func (c *Cache) getChunkWithOrigin(ctx context.Context, src ChunkSource, mode Mode, ref ChunkRef, class FetchClass, pin bool) ([]byte, bool, error) {
-	if mode == ModeNone || mode == ModeReadahead {
-		data, err := src.Fetch(ctx, ref, FetchDemand)
-		if err == nil {
-			data = transformChunk(src, ref, data)
-			if err = validateChunk(ctx, src, ref, data); err != nil {
-				return nil, false, err
-			}
-			observeChunk(src, ref, data)
-		}
-		return data, false, err
-	}
-
-	key := c.payloadKey(src, ref)
-
+// readDiskEntry serves ref from the disk cache only. It returns hit=false
+// (and evicts a bad entry) when the chunk is not indexed or its file cannot be
+// read, so the caller can go upstream; it never fetches live. On hit=true the
+// data or a validation error is final.
+func (c *Cache) readDiskEntry(ctx context.Context, src ChunkSource, ref ChunkRef, key string, pin bool) ([]byte, bool, error) {
 	c.mu.Lock()
 	entry, ok := c.diskEntries[key]
 	c.mu.Unlock()
@@ -1201,7 +1191,7 @@ func (c *Cache) getChunkWithOrigin(ctx context.Context, src ChunkSource, mode Mo
 			}
 			data = transformChunk(src, ref, data)
 			if err := validateChunk(ctx, src, ref, data); err != nil {
-				return nil, false, err
+				return nil, true, err
 			}
 			observeChunk(src, ref, data)
 			return data, true, nil
@@ -1230,6 +1220,28 @@ func (c *Cache) getChunkWithOrigin(ctx context.Context, src ChunkSource, mode Mo
 		if wasPinned {
 			_ = os.Remove(pinnedMarkerPath(entry.path))
 		}
+	}
+
+	return nil, false, nil
+}
+
+func (c *Cache) getChunkWithOrigin(ctx context.Context, src ChunkSource, mode Mode, ref ChunkRef, class FetchClass, pin bool) ([]byte, bool, error) {
+	if mode == ModeNone || mode == ModeReadahead {
+		data, err := src.Fetch(ctx, ref, FetchDemand)
+		if err == nil {
+			data = transformChunk(src, ref, data)
+			if err = validateChunk(ctx, src, ref, data); err != nil {
+				return nil, false, err
+			}
+			observeChunk(src, ref, data)
+		}
+		return data, false, err
+	}
+
+	key := c.payloadKey(src, ref)
+
+	if data, hit, err := c.readDiskEntry(ctx, src, ref, key, pin); hit {
+		return data, err == nil, err
 	}
 
 	c.log.Debug("rangecache: disk miss", "chunk", ref.Index, "key", key[:8], "class", class)

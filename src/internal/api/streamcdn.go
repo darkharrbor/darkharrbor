@@ -155,7 +155,13 @@ type cdnChunkSource struct {
 	// adopted into c.url/c.reresolve, avoiding redundant parallel failover on
 	// every subsequent window. Guarded by c.mu.
 	stallAdopted bool
+	// adoptedCrossLaneGrace overrides stallAdoptedCrossLaneGrace (tests).
+	adoptedCrossLaneGrace time.Duration
 }
+
+// stallAdoptedCrossLaneGrace is how long a window fetch from a stall-adopted
+// alternate may run before hash-proven cross-lane recovery is raced against it.
+const stallAdoptedCrossLaneGrace = 3 * time.Second
 
 const (
 	cdnEarlyReresolveScore = -20
@@ -425,8 +431,14 @@ func (c *cdnChunkSource) Fetch(ctx context.Context, ref rangecache.ChunkRef, cla
 	}
 	end := start + ref.Size - 1
 
-	if stall := rangecache.StallSignalFromContext(ctx); stall != nil && !c.isStallAdopted() && (len(c.altCandidates) > 0 || c.crossLaneRecover != nil) {
-		return c.fetchWithStallFailover(ctx, stall, ref, start, end)
+	if stall := rangecache.StallSignalFromContext(ctx); stall != nil {
+		// After a stall-adopted alternate, alternates are not raced again,
+		// but hash-proven cross-lane recovery stays available: the adopted
+		// provider can hang too (REVIEW #8884).
+		adopted := c.isStallAdopted()
+		if (len(c.altCandidates) > 0 && !adopted) || c.crossLaneRecover != nil {
+			return c.fetchWithStallFailover(ctx, stall, ref, start, end, adopted)
+		}
 	}
 	return c.fetchStandard(ctx, ref, start, end)
 }
@@ -519,7 +531,13 @@ func (c *cdnChunkSource) tryCrossLane(ctx context.Context, start, end, expectedS
 // already stalled or stalls mid-fetch, races alternate debrid providers and
 // proof-gated cross-lane recovery in parallel so whichever delivers verified
 // bytes first wins.
-func (c *cdnChunkSource) fetchWithStallFailover(ctx context.Context, stall *rangecache.StallSignal, ref rangecache.ChunkRef, start, end int64) ([]byte, error) {
+//
+// adopted means an alternate was already adopted after an earlier stall: the
+// one-shot stall signal is still set, so alternates are skipped and the
+// cross-lane race starts only once the current fetch has been outstanding for
+// stallAdoptedCrossLaneGrace, so a healthy adopted provider is not doubled on
+// every window while a hung one still cannot hold playback.
+func (c *cdnChunkSource) fetchWithStallFailover(ctx context.Context, stall *rangecache.StallSignal, ref rangecache.ChunkRef, start, end int64, adopted bool) ([]byte, error) {
 	type fetchRes struct {
 		data []byte
 		err  error
@@ -547,6 +565,10 @@ func (c *cdnChunkSource) fetchWithStallFailover(ctx context.Context, stall *rang
 		recCtx, recCancel := context.WithCancel(raceCtx)
 		recCh := make(chan fetchRes, 2)
 		go func() {
+			if adopted {
+				recCh <- fetchRes{err: rangecache.ErrStallFallbackUnavailable}
+				return
+			}
 			if d, ok := c.tryAltProviders(recCtx, start, end, true); ok {
 				recCh <- fetchRes{data: d}
 				return
@@ -580,13 +602,22 @@ func (c *cdnChunkSource) fetchWithStallFailover(ctx context.Context, stall *rang
 		}()
 	}
 
-	if stall.Stalled() {
+	var graceCh <-chan time.Time
+	if adopted {
+		grace := c.adoptedCrossLaneGrace
+		if grace <= 0 {
+			grace = stallAdoptedCrossLaneGrace
+		}
+		t := time.NewTimer(grace)
+		defer t.Stop()
+		graceCh = t.C
+	} else if stall.Stalled() {
 		startAlt()
 	}
 
 	for {
 		var stallCh <-chan struct{}
-		if altCh == nil {
+		if altCh == nil && !adopted {
 			stallCh = stall.Done()
 		}
 		select {
@@ -594,6 +625,9 @@ func (c *cdnChunkSource) fetchWithStallFailover(ctx context.Context, stall *rang
 			raceCancel()
 			return nil, ctx.Err()
 		case <-stallCh:
+			startAlt()
+		case <-graceCh:
+			graceCh = nil
 			startAlt()
 		case res := <-primaryCh:
 			if res.err == nil {

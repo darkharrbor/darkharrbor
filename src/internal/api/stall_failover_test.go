@@ -174,3 +174,87 @@ func TestCDNStreamStall_HungAltProviderDoesNotBlockCrossLane(t *testing.T) {
 		t.Fatal("cross-lane recovery never ran")
 	}
 }
+
+// REVIEW #8884 finding 1: after a stall-adopted alternate, that alternate can
+// hang too. Hash-proven cross-lane recovery must still rescue later windows.
+func TestCDNStreamStall_CrossLaneAfterAdoptedAltHangs(t *testing.T) {
+	payload := bytes.Repeat([]byte("cdn-adopt-xlane-p-"), 256) // 4608 bytes, 3 windows
+
+	gate := make(chan struct{})
+	defer close(gate)
+	hangUntilDone := func(r *http.Request) {
+		select {
+		case <-gate:
+		case <-r.Context().Done():
+		}
+	}
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hangUntilDone(r) // primary hangs on every window
+	}))
+	defer primarySrv.Close()
+	var altWindow0 atomic.Int32
+	altSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		spec := strings.TrimPrefix(r.Header.Get("Range"), "bytes=")
+		parts := strings.SplitN(spec, "-", 2)
+		start, _ := strconv.ParseInt(parts[0], 10, 64)
+		end, _ := strconv.ParseInt(parts[1], 10, 64)
+		if start != 0 || end == 0 {
+			hangUntilDone(r) // the adopted alternate hangs from window 1 on
+			return
+		}
+		altWindow0.Add(1)
+		if end >= int64(len(payload)) {
+			end = int64(len(payload)) - 1
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[start : end+1])
+	}))
+	defer altSrv.Close()
+
+	src := makeCDNSourceFromCache(primarySrv.URL, 1536, int64(len(payload)), "video/x-matroska", nil)
+	src.key = "torrent|stall-adopt-xlane-item"
+	src.bitrateBps = 77_000_000
+	src.log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	src.adoptedCrossLaneGrace = 50 * time.Millisecond
+	src.altCandidates = []altProviderCandidate{{
+		name: "alt-then-hang",
+		confirm: func(ctx context.Context) (cdnReResolver, error) {
+			return func(context.Context) (string, error) { return altSrv.URL, nil }, nil
+		},
+	}}
+	var crossLaneWins atomic.Int32
+	src.crossLaneRecover = func(ctx context.Context, start, end int64) (torrentCrossLaneResult, error) {
+		if start == 0 { // no cross-lane copy of window 0: the alternate wins it
+			<-ctx.Done()
+			return torrentCrossLaneResult{}, ctx.Err()
+		}
+		crossLaneWins.Add(1)
+		data := append([]byte(nil), payload[start:end+1]...)
+		return torrentCrossLaneResult{data: data, blocks: 1, bytes: int64(len(data))}, nil
+	}
+
+	cache := rangecache.New(rangecache.Config{
+		ReadaheadEnabled: false,
+		DiskCachePath:    t.TempDir(),
+		DiskCacheSizeMB:  8,
+		StallWindow:      60 * time.Millisecond,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer cache.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	rec := httptest.NewRecorder()
+	if err := cache.Stream(ctx, src, rangecache.ModeNone, int64(len(payload)), rec, "", 1); err != nil {
+		t.Fatalf("Stream error: %v (alt window0 %d, cross-lane wins %d)", err, altWindow0.Load(), crossLaneWins.Load())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload) {
+		t.Fatalf("streamed bytes mismatch: got %d, want %d", rec.Body.Len(), len(payload))
+	}
+	if !src.isStallAdopted() || altWindow0.Load() < 1 {
+		t.Fatalf("alternate not adopted for window 0 (adopted=%v hits=%d)", src.isStallAdopted(), altWindow0.Load())
+	}
+	if crossLaneWins.Load() < 2 {
+		t.Fatalf("cross-lane wins = %d, want >= 2 (windows 1 and 2)", crossLaneWins.Load())
+	}
+}

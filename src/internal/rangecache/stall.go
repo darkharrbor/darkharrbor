@@ -444,15 +444,13 @@ func (c *Cache) fetchOrOpenFallback(
 	abstained *bool,
 ) ([]byte, bool, VerifiedRangeStream, error) {
 	// Fast path: if the chunk is already on disk, serve it immediately
-	// without spawning goroutines or consulting the fallback lane.
+	// without spawning goroutines or consulting the fallback lane. Only a
+	// successful disk read short-cuts: a missing or unreadable file (e.g. a
+	// concurrent eviction) falls through to the upstream/fallback race
+	// below, never to an unraced live fetch (REVIEW #8884).
 	if mode == ModeDisk || mode == ModeFull {
-		key := c.payloadKey(src, ref)
-		c.mu.Lock()
-		_, onDisk := c.diskEntries[key]
-		c.mu.Unlock()
-		if onDisk {
-			data, fromDisk, err := c.getChunkWithOrigin(ctx, src, mode, ref, FetchDemand, false)
-			return data, fromDisk, nil, err
+		if data, hit, err := c.readDiskEntry(ctx, src, ref, c.payloadKey(src, ref), false); hit {
+			return data, err == nil, nil, err
 		}
 	}
 
