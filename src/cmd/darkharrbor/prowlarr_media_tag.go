@@ -16,7 +16,8 @@ import (
 )
 
 // runProwlarrMediaTagCommand creates the Prowlarr tag that holds DH's music,
-// audiobook and e-book indexers (D-191, NEXT #2654) and seeds it once.
+// audiobook and e-book indexers (D-191, NEXT #2654), seeds it once and saves
+// the label to the configure-managed settings file (NEXT #9101).
 func runProwlarrMediaTagCommand(args []string) int {
 	fs := flag.NewFlagSet("prowlarr-media-tag", flag.ContinueOnError)
 	label := fs.String("label", "", "tag label (default: HARRBOR_PROWLARR_MEDIA_TAG, else "+arrsetup.DefaultMediaTag+")")
@@ -33,10 +34,10 @@ func runProwlarrMediaTagCommand(args []string) int {
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
-	return prowlarrMediaTag(ctx, os.Stdout, os.Stderr, cfg, *label)
+	return prowlarrMediaTag(ctx, os.Stdout, os.Stderr, cfg, *label, config.TuningPath())
 }
 
-func prowlarrMediaTag(ctx context.Context, out, errOut io.Writer, cfg *config.Config, label string) int {
+func prowlarrMediaTag(ctx context.Context, out, errOut io.Writer, cfg *config.Config, label, tuningPath string) int {
 	if !cfg.SelectionMode() {
 		fmt.Fprintln(errOut, "prowlarr-media-tag: HARRBOR_PROWLARR_BASE_URL and HARRBOR_PROWLARR_API_KEY are required")
 		return 1
@@ -73,8 +74,24 @@ func prowlarrMediaTag(ctx context.Context, out, errOut io.Writer, cfg *config.Co
 	default:
 		fmt.Fprintf(out, "OK tag %q (id %d) already exists; left unchanged\n", label, res.TagID)
 	}
-	if !strings.EqualFold(strings.TrimSpace(cfg.Prowlarr.MediaTag), label) {
-		fmt.Fprintf(out, "NOTE set HARRBOR_PROWLARR_MEDIA_TAG=%s so music/book searches use this tag\n", label)
+	if strings.EqualFold(strings.TrimSpace(cfg.Prowlarr.MediaTag), label) {
+		return 0
 	}
+	// Music/book searches only use the tag once DH knows its label: save it
+	// to the settings file the daemon reads at start, keeping every other key.
+	if err := saveMediaTag(tuningPath, label); err != nil {
+		fmt.Fprintf(errOut, "prowlarr-media-tag: saving the tag to %s failed (%v); set HARRBOR_PROWLARR_MEDIA_TAG=%s by hand\n", tuningPath, err, label)
+		return 1
+	}
+	fmt.Fprintf(out, "OK saved HARRBOR_PROWLARR_MEDIA_TAG=%s to %s; restart DarkHarrbor to use it\n", label, tuningPath)
 	return 0
+}
+
+func saveMediaTag(path, label string) error {
+	values, err := config.ReadTuning(path)
+	if err != nil {
+		return err
+	}
+	values["HARRBOR_PROWLARR_MEDIA_TAG"] = label
+	return config.WriteTuning(path, values)
 }

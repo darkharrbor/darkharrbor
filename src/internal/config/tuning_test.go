@@ -505,3 +505,25 @@ func TestBackupDefaultsEnvironmentAndTuning(t *testing.T) {
 		}
 	}
 }
+
+// NEXT #9101: the media tag saved by `darkharrbor prowlarr-media-tag` is a
+// managed setting and wins over the environment like other tunables.
+func TestProwlarrMediaTagTuning(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "darkharrbor.conf")
+	if err := WriteTuning(path, map[string]string{"HARRBOR_PROWLARR_MEDIA_TAG": "darkharrbor-media"}); err != nil {
+		t.Fatal(err)
+	}
+	values, warnings, err := ReadTuningWithWarnings(path)
+	if err != nil || len(warnings) != 0 {
+		t.Fatalf("read: %v warnings %v", err, warnings)
+	}
+	cfg := defaultConfig()
+	cfg.Prowlarr.MediaTag = "from-env"
+	applyTuning(&cfg, values)
+	if cfg.Prowlarr.MediaTag != "darkharrbor-media" {
+		t.Fatalf("MediaTag = %q", cfg.Prowlarr.MediaTag)
+	}
+	if err := WriteTuning(path, map[string]string{"HARRBOR_PROWLARR_MEDIA_TAG": "a\nb"}); err == nil {
+		t.Fatal("multi-line tag accepted")
+	}
+}
