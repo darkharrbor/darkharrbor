@@ -418,10 +418,16 @@ type fallbackResponseWriter struct {
 	flusher http.Flusher
 	flush   bool
 	onWrite func(int)
+	// clientErr is the first error from the client writer; a fallback
+	// failing on it is not resumable.
+	clientErr error
 }
 
 func (f *fallbackResponseWriter) Write(p []byte) (int, error) {
 	n, err := f.w.Write(p)
+	if err != nil && f.clientErr == nil {
+		f.clientErr = err
+	}
 	if n > 0 {
 		if f.onWrite != nil {
 			f.onWrite(n)

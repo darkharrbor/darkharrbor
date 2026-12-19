@@ -523,3 +523,141 @@ func TestStreamStall_MissingDiskFileStillRacesFallback(t *testing.T) {
 		t.Fatalf("fallbackOpened = %d, want 1", fallbackOpened.Load())
 	}
 }
+
+type partialRangeStream struct {
+	data []byte
+	err  error
+}
+
+func (s *partialRangeStream) StreamTo(ctx context.Context, w io.Writer) (int64, error) {
+	n, err := w.Write(s.data)
+	if err != nil {
+		return int64(n), err
+	}
+	return int64(n), s.err
+}
+
+// REVIEW #8907: a verified fallback that fails part-way resumes from the
+// primary source byte-exact (exact-size source: whole chunks the fallback
+// already sent are skipped without a fetch) instead of truncating.
+func TestStreamStall_PartialFallbackResumesPrimaryByteExact(t *testing.T) {
+	payload := bytes.Repeat([]byte("resume-after-partial-fallback!!!"), 128) // 4096 bytes
+	chunks := [][]byte{payload[0:1024], payload[1024:2048], payload[2048:3072], payload[3072:4096]}
+
+	var mu sync.Mutex
+	fetched := map[int]int{}
+	var fallbackStart atomic.Int64
+	fallbackStart.Store(-1)
+	opened := make(chan struct{})
+	var openOnce sync.Once
+	src := &stallTestSource{
+		key:        "stall-partial-fallback",
+		chunks:     chunks,
+		exactSizes: true,
+		bitrateBps: 80_000_000,
+		fetchFn: func(ctx context.Context, ref ChunkRef, class FetchClass) ([]byte, error) {
+			mu.Lock()
+			fetched[ref.Index]++
+			mu.Unlock()
+			// Slow until the fallback has opened, so the fallback wins the
+			// race at chunk 0 deterministically; fine afterwards.
+			select {
+			case <-opened:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			select {
+			case <-time.After(20 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return append([]byte(nil), chunks[ref.Index]...), nil
+		},
+		fallbackFn: func(ctx context.Context, start, end int64) (VerifiedRangeStream, error) {
+			fallbackStart.CompareAndSwap(-1, start)
+			defer openOnce.Do(func() { close(opened) })
+			// Block 0 verified (2600 bytes), then the next block is unavailable.
+			stop := start + 2600
+			if stop > end+1 {
+				stop = end + 1
+			}
+			return &partialRangeStream{data: payload[start:stop], err: ErrStallFallbackUnavailable}, nil
+		},
+	}
+
+	cache := New(Config{
+		DiskCachePath:   t.TempDir(),
+		DiskCacheSizeMB: 8,
+		StallWindow:     50 * time.Millisecond,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer cache.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	rec := httptest.NewRecorder()
+	if err := cache.Stream(ctx, src, ModeNone, int64(len(payload)), rec, "", 1); err != nil {
+		t.Fatalf("Stream error: %v (got %d bytes)", err, rec.Body.Len())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload) {
+		t.Fatalf("body mismatch: got %d bytes, want %d", rec.Body.Len(), len(payload))
+	}
+	if got := fallbackStart.Load(); got != 0 {
+		t.Fatalf("fallback opened at %d, want 0", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if fetched[1] != 0 {
+		t.Fatalf("chunk 1 fetched %d times; the fallback already sent it whole", fetched[1])
+	}
+	if fetched[2] < 1 || fetched[3] < 1 {
+		t.Fatalf("chunks 2/3 not fetched after resume: %v", fetched)
+	}
+}
+
+// A client write error during the fallback is never resumed.
+func TestStreamStall_FallbackClientWriteErrorIsFinal(t *testing.T) {
+	payload := bytes.Repeat([]byte("client-gone-xx!!"), 128) // 2048 bytes
+	chunks := [][]byte{payload[0:1024], payload[1024:2048]}
+	var fetches atomic.Int32
+	src := &stallTestSource{
+		key:        "stall-fallback-client-gone",
+		chunks:     chunks,
+		exactSizes: true,
+		bitrateBps: 80_000_000,
+		fetchFn: func(ctx context.Context, ref ChunkRef, class FetchClass) ([]byte, error) {
+			fetches.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		fallbackFn: func(ctx context.Context, start, end int64) (VerifiedRangeStream, error) {
+			return &sliceRangeStream{data: payload[start : end+1]}, nil
+		},
+	}
+	cache := New(Config{
+		DiskCachePath:   t.TempDir(),
+		DiskCacheSizeMB: 8,
+		StallWindow:     50 * time.Millisecond,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer cache.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	w := &failingWriter{header: http.Header{}}
+	err := cache.Stream(ctx, src, ModeNone, int64(len(payload)), w, "", 1)
+	if err == nil || !errors.Is(err, errClientGone) {
+		t.Fatalf("Stream err = %v, want client write error", err)
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("fetches = %d, want 1 (no resume after a client write error)", got)
+	}
+}
+
+var errClientGone = errors.New("client gone")
+
+type failingWriter struct {
+	header http.Header
+}
+
+func (f *failingWriter) Header() http.Header       { return f.header }
+func (f *failingWriter) WriteHeader(int)           {}
+func (f *failingWriter) Write([]byte) (int, error) { return 0, errClientGone }

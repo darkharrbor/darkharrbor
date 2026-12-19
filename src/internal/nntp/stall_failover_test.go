@@ -480,6 +480,91 @@ func TestNNTPStreamStall_CrossLaneHashProvenFallbackEndToEnd(t *testing.T) {
 	}
 }
 
+// REVIEW #8907: a verified cross-lane copy that runs out part-way (block 0
+// proven, block 1 unavailable) must not truncate the response: playback
+// resumes byte-exact from the delayed-but-working NNTP source.
+func TestNNTPStreamStall_PartialCrossLaneResumesFromNNTP(t *testing.T) {
+	media := bytes.Repeat([]byte("partial-xlane-resume-nntp-bytes!"), 128) // 4096 bytes
+	nzbData := buildTestNZB([]struct {
+		id   string
+		size int
+	}{
+		{id: "px-0@ex", size: 1024},
+		{id: "px-1@ex", size: 1024},
+		{id: "px-2@ex", size: 1024},
+		{id: "px-3@ex", size: 1024},
+	})
+	sum0 := md5.Sum(media[0:2048])    // #nosec G401 -- PAR2 IFSC uses MD5.
+	sum1 := md5.Sum(media[2048:4096]) // #nosec G401 -- PAR2 IFSC uses MD5.
+	proofIndex := &archiveparser.PAR2ProofIndex{
+		SliceSize: 2048,
+		Files: []archiveparser.PAR2ProofFile{{
+			NZBFileIndex: 0,
+			Length:       int64(len(media)),
+			BlockMD5:     append(append([]byte(nil), sum0[:]...), sum1[:]...),
+		}},
+	}
+
+	// Primary NNTP is slow (100ms per article, stall window 60ms) but works.
+	slowSrv := startScriptedNNTPServer(t, map[string][]byte{
+		"px-0@ex": media[0:1024],
+		"px-1@ex": media[1024:2048],
+		"px-2@ex": media[2048:3072],
+		"px-3@ex": media[3072:4096],
+	}, 100*time.Millisecond, nil)
+	host, port := slowSrv.hostPort(t)
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rc := rangecache.New(rangecache.Config{
+		DiskCachePath:   t.TempDir(),
+		DiskCacheSizeMB: 8,
+		StallWindow:     60 * time.Millisecond,
+	}, log)
+	defer rc.Close()
+
+	cfg := Config{Host: host, Port: port, Connections: 4}
+	prov := New(cfg, log)
+	prov.SetProviderName("newshosting")
+	defer prov.Close()
+	sc := NewSegmentCache(CacheConfig{
+		Mode:                 CacheModeDisk,
+		TotalConnections:     4,
+		DemandConnections:    2,
+		ReadaheadConnections: 2,
+	}, cfg, rc, log)
+	defer sc.Close()
+	prov.SetCache(sc)
+	prov.SetPAR2Repair(func(ctx context.Context, itemID string) *archiveparser.PAR2ProofIndex {
+		return proofIndex
+	}, PAR2RepairBudget{MaxBytes: 16 << 20, MaxDuration: 5 * time.Second})
+
+	var block0, block1 atomic.Int32
+	prov.SetCrossLaneRecovery(func(ctx context.Context, itemID string, fileIndex int, fileSize int64, proof PAR2Proof) (CrossLaneBlock, error) {
+		if proof.Offset != 0 {
+			block1.Add(1)
+			return CrossLaneBlock{}, ErrCrossLaneAbstain
+		}
+		block0.Add(1)
+		return CrossLaneBlock{
+			Data: append([]byte(nil), media[0:2048]...),
+			Lane: contentproof.LaneTorrent,
+		}, nil
+	})
+
+	ctx, cancel := context.WithTimeout(rangecache.WithStreamBitrate(context.Background(), 80_000_000), 4*time.Second)
+	defer cancel()
+	rec := httptest.NewRecorder()
+	if err := prov.Stream(ctx, "item-px-1", nzbData, 0, rec, "bytes=0-4095"); err != nil {
+		t.Fatalf("Stream error: %v (got %d bytes, block0 %d, block1 %d)", err, rec.Body.Len(), block0.Load(), block1.Load())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), media) {
+		t.Fatalf("streamed bytes mismatch: got %d bytes, want %d", rec.Body.Len(), len(media))
+	}
+	if block0.Load() < 1 || block1.Load() < 1 {
+		t.Fatalf("cross-lane not exercised as scripted: block0 %d, block1 %d", block0.Load(), block1.Load())
+	}
+}
+
 // cancelledNotYetDoneCtx models the instant after a client disconnect where
 // the race's derived context is already cancelled (so every racer returns
 // context.Canceled) but the select in fetchArticleStallAware has not yet

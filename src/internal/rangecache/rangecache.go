@@ -292,6 +292,10 @@ type Cache struct {
 	pinnedSizeB   int64
 	sweeperCtx    context.Context
 	sweeperCancel context.CancelFunc
+	// raWG counts live readahead goroutines so Close can wait for any
+	// in-progress chunk persist to finish before the caller removes the
+	// disk cache directory.
+	raWG          sync.WaitGroup
 	sweeperDone   chan struct{}
 	sessionMu     sync.Mutex
 	sessions      map[string]*readaheadSession
@@ -463,7 +467,22 @@ func (c *Cache) Close() {
 	}
 	c.sessions = make(map[string]*readaheadSession)
 	c.sessionMu.Unlock()
+	// Wait (bounded) for cancelled readahead goroutines to exit, so none is
+	// still writing a chunk into the cache directory after Close returns.
+	done := make(chan struct{})
+	go func() {
+		c.raWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(closeReadaheadWait):
+		c.log.Warn("rangecache: close timed out waiting for readahead goroutines", "wait", closeReadaheadWait.String())
+	}
 }
+
+// closeReadaheadWait bounds how long Close waits for readahead goroutines.
+const closeReadaheadWait = 5 * time.Second
 
 // raActiveFor reports whether read-ahead runs for a stream in mode m.
 func (c *Cache) raActiveFor(m Mode) bool {
@@ -680,7 +699,11 @@ func (c *Cache) stream(
 			sess.steady = int32(steady)
 			sess.activeLimit.Store(int32(steady))
 			for ra := 0; ra < ceiling; ra++ {
-				go c.readaheadGoroutine(sessCtx, src, mode, refs, &sess.writePos, sess.buf, sess.claimed, &sess.mu, sess.headCond, sess, int32(ra))
+				c.raWG.Add(1)
+				go func(ra int32) {
+					defer c.raWG.Done()
+					c.readaheadGoroutine(sessCtx, src, mode, refs, &sess.writePos, sess.buf, sess.claimed, &sess.mu, sess.headCond, sess, ra)
+				}(int32(ra))
 			}
 			go c.sessionReaper(sessKey, sess)
 			c.log.Debug("rangecache: new readahead session", "key", sessKey[:8], "ns", src.Key(), "ceiling", ceiling, "steady", steady)
@@ -853,7 +876,13 @@ func (c *Cache) stream(
 		}
 		return 0, false
 	}
-	streamFallback := func(vs VerifiedRangeStream) error {
+	// dropN counts bytes a failed verified fallback already delivered that
+	// the chunk loop must skip when it resumes (REVIEW #8907).
+	var dropN int64
+	// streamFallback streams vs and reports whether a failure is resumable:
+	// any failure other than a client write error or the request ending
+	// leaves the response open so the chunk loop can carry on byte-exact.
+	streamFallback := func(vs VerifiedRangeStream) (error, bool) {
 		fw := &fallbackResponseWriter{
 			w:       w,
 			flusher: flusher,
@@ -869,9 +898,9 @@ func (c *Cache) stream(
 		}
 		_, err := vs.StreamTo(ctx, fw)
 		if err != nil {
-			return fmt.Errorf("rangecache: verified stall fallback error: %w", err)
+			return fmt.Errorf("rangecache: verified stall fallback error: %w", err), fw.clientErr == nil && ctx.Err() == nil
 		}
-		return nil
+		return nil, false
 	}
 
 	for workIdx, wi := range work {
@@ -883,6 +912,23 @@ func (c *Cache) stream(
 			atomic.StoreInt64(&sess.writePos, int64(wi))
 		}
 		ref := refs[wi]
+
+		// Resuming after a failed fallback: with exact sizes, chunks the
+		// fallback already delivered in full are skipped without a fetch.
+		if dropN > 0 && src.ExactSizes() {
+			n := ref.Size
+			if skip := rangeStart - declStart[wi]; skip > 0 {
+				n -= skip
+			}
+			if isPartial && n > span-emitted {
+				n = span - emitted
+			}
+			if n >= 0 && n <= dropN {
+				dropN -= n
+				emitted += n
+				continue
+			}
+		}
 
 		// Try read-ahead buffer first (via session).
 		var data []byte
@@ -947,7 +993,27 @@ func (c *Cache) stream(
 			}
 			if fallbackStream != nil {
 				detector.EndWait()
-				return streamFallback(fallbackStream)
+				before := emitted
+				ferr, resumable := streamFallback(fallbackStream)
+				if ferr == nil {
+					return nil
+				}
+				if !resumable || (isPartial && emitted >= span) {
+					return ferr
+				}
+				// The verified copy ran out part-way (e.g. a later block is
+				// unavailable). Resume from the primary path at this chunk,
+				// skipping exactly the bytes the fallback already sent, and
+				// do not reopen the fallback for this stream.
+				c.log.Warn("rangecache: verified stall fallback ended early, resuming primary",
+					"event", "stream_stall_fallback_resume",
+					"key", src.Key(),
+					"fallback_bytes", emitted-before,
+					"err", ferr)
+				dropN = emitted - before
+				emitted = before
+				fallbackAbstained = true
+				data, fromDisk, err = c.getChunkWithOrigin(fetchCtx, src, mode, ref, FetchDemand, false)
 			}
 			if err != nil {
 				detector.EndWait()
@@ -976,6 +1042,16 @@ func (c *Cache) stream(
 			if int64(len(data)) > remain {
 				data = data[:remain]
 			}
+		}
+
+		if dropN > 0 && len(data) > 0 {
+			d := int64(len(data))
+			if d > dropN {
+				d = dropN
+			}
+			data = data[d:]
+			dropN -= d
+			emitted += d
 		}
 
 		var writeDur time.Duration
