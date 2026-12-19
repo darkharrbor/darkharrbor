@@ -903,6 +903,29 @@ func (c *Cache) stream(
 		return nil, false
 	}
 
+	// skipDelivered reports (and accounts) a chunk that a failed fallback
+	// already delivered in full, so the resume never refetches it. Only an
+	// exact-size source knows a chunk's decoded length without fetching it;
+	// other sources refetch and drop the delivered prefix below.
+	skipDelivered := func(wi int) bool {
+		if dropN <= 0 || !src.ExactSizes() {
+			return false
+		}
+		n := refs[wi].Size
+		if skip := rangeStart - declStart[wi]; skip > 0 {
+			n -= skip
+		}
+		if isPartial && n > span-emitted {
+			n = span - emitted
+		}
+		if n < 0 || n > dropN {
+			return false
+		}
+		dropN -= n
+		emitted += n
+		return true
+	}
+
 	for workIdx, wi := range work {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -915,19 +938,8 @@ func (c *Cache) stream(
 
 		// Resuming after a failed fallback: with exact sizes, chunks the
 		// fallback already delivered in full are skipped without a fetch.
-		if dropN > 0 && src.ExactSizes() {
-			n := ref.Size
-			if skip := rangeStart - declStart[wi]; skip > 0 {
-				n -= skip
-			}
-			if isPartial && n > span-emitted {
-				n = span - emitted
-			}
-			if n >= 0 && n <= dropN {
-				dropN -= n
-				emitted += n
-				continue
-			}
+		if skipDelivered(wi) {
+			continue
 		}
 
 		// Try read-ahead buffer first (via session).
@@ -1013,6 +1025,10 @@ func (c *Cache) stream(
 				dropN = emitted - before
 				emitted = before
 				fallbackAbstained = true
+				if skipDelivered(wi) {
+					// The handoff chunk itself was delivered in full (REVIEW #9033).
+					continue
+				}
 				data, fromDisk, err = c.getChunkWithOrigin(fetchCtx, src, mode, ref, FetchDemand, false)
 			}
 			if err != nil {

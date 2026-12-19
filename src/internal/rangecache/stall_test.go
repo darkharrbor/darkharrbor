@@ -614,6 +614,62 @@ func TestStreamStall_PartialFallbackResumesPrimaryByteExact(t *testing.T) {
 	}
 }
 
+// REVIEW #9033: the handoff chunk itself, delivered in full by the failed
+// fallback, must not be refetched; here it is permanently unavailable on the
+// primary while the remaining chunks are fine.
+func TestStreamStall_PartialFallbackSkipsDeliveredHandoffChunk(t *testing.T) {
+	payload := bytes.Repeat([]byte("handoff-chunk-never-refetched!!!"), 128) // 4096 bytes
+	chunks := [][]byte{payload[0:1024], payload[1024:2048], payload[2048:3072], payload[3072:4096]}
+
+	var mu sync.Mutex
+	fetched := map[int]int{}
+	src := &stallTestSource{
+		key:        "stall-partial-fallback-handoff",
+		chunks:     chunks,
+		exactSizes: true,
+		bitrateBps: 80_000_000,
+		fetchFn: func(ctx context.Context, ref ChunkRef, class FetchClass) ([]byte, error) {
+			mu.Lock()
+			fetched[ref.Index]++
+			mu.Unlock()
+			if ref.Index == 0 {
+				<-ctx.Done() // chunk 0 never comes back from the primary
+				return nil, ctx.Err()
+			}
+			return append([]byte(nil), chunks[ref.Index]...), nil
+		},
+		fallbackFn: func(ctx context.Context, start, end int64) (VerifiedRangeStream, error) {
+			stop := start + 2600
+			if stop > end+1 {
+				stop = end + 1
+			}
+			return &partialRangeStream{data: payload[start:stop], err: ErrStallFallbackUnavailable}, nil
+		},
+	}
+
+	cache := New(Config{
+		DiskCachePath:   t.TempDir(),
+		DiskCacheSizeMB: 8,
+		StallWindow:     50 * time.Millisecond,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer cache.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	rec := httptest.NewRecorder()
+	if err := cache.Stream(ctx, src, ModeNone, int64(len(payload)), rec, "", 1); err != nil {
+		t.Fatalf("Stream error: %v (got %d bytes)", err, rec.Body.Len())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload) {
+		t.Fatalf("body mismatch: got %d bytes, want %d", rec.Body.Len(), len(payload))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if fetched[0] != 1 || fetched[1] != 0 {
+		t.Fatalf("fetches = %v, want chunk 0 once (pre-stall) and chunk 1 never", fetched)
+	}
+}
+
 // A client write error during the fallback is never resumed.
 func TestStreamStall_FallbackClientWriteErrorIsFinal(t *testing.T) {
 	payload := bytes.Repeat([]byte("client-gone-xx!!"), 128) // 2048 bytes
