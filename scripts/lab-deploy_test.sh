@@ -21,10 +21,11 @@ cat >"$root/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "docker $*" >>"$STUB_LOG"
 case "$1" in
+    ps) [ "${STUB_NO_CONTAINER:-0}" = 1 ] || echo c0ffee ;;
     inspect)
         [ "${STUB_NO_CONTAINER:-0}" = 1 ] && exit 1
         case "$3" in
-            *.Image*) echo sha256:running ;;
+            *.Image*) [ "${STUB_INSPECT_FAIL:-0}" = 1 ] && exit 1; echo sha256:running ;;
             *) echo "${STUB_STATE:-running healthy}" ;;
         esac ;;
     build) [ "${STUB_BUILD_FAIL:-0}" = 1 ] && exit 1 ;;
@@ -145,6 +146,40 @@ live=$(setup nohealth)
 export STUB_LOG=$live/../docker.log
 out=$(cd "$live" && STUB_STATE="running none" bash "$script" 2>&1)
 check "nohealth: marker" grep -q "^DARKHARRBOR DEPLOYED " <<<"$out"
+
+# 10. Existing backup branch at another commit: refuses and leaves every ref alone.
+live=$(setup backupclash)
+export STUB_LOG=$live/../docker.log
+(cd "$live" && git checkout -q main && echo mine >g && git add g && git commit -qm mine && git checkout -q release)
+mine=$(git -C "$live" rev-parse main)
+(cd "$live" && git branch "main-before-deploy-${mine:0:12}" main && git checkout -q "main-before-deploy-${mine:0:12}" \
+    && echo more >h && git add h && git commit -qm more && git checkout -q release)
+other=$(git -C "$live" rev-parse "main-before-deploy-${mine:0:12}")
+out=$(cd "$live" && bash "$script" 2>&1)
+rc=$?
+check "backupclash: exit non-zero" [ "$rc" != 0 ]
+check "backupclash: backup branch unchanged" [ "$(git -C "$live" rev-parse "main-before-deploy-${mine:0:12}")" = "$other" ]
+check "backupclash: main unchanged" [ "$(git -C "$live" rev-parse main)" = "$mine" ]
+check "backupclash: no docker build" bash -c '! grep -q "docker build" "$1"' _ "$STUB_LOG"
+
+# 11. Existing backup branch already at the old main: reused, deploy goes on.
+live=$(setup backupsame)
+export STUB_LOG=$live/../docker.log
+(cd "$live" && git checkout -q main && echo mine >g && git add g && git commit -qm mine && git checkout -q release)
+mine=$(git -C "$live" rev-parse main)
+git -C "$live" branch "main-before-deploy-${mine:0:12}" main
+out=$(cd "$live" && bash "$script" 2>&1)
+check "backupsame: marker" grep -q "^DARKHARRBOR DEPLOYED " <<<"$out"
+
+# 12. Container exists but its image cannot be read: stops before git or build; no latest fallback.
+live=$(setup inspectfail)
+export STUB_LOG=$live/../docker.log
+out=$(cd "$live" && STUB_INSPECT_FAIL=1 bash "$script" 2>&1)
+rc=$?
+check "inspectfail: exit non-zero" [ "$rc" != 0 ]
+check "inspectfail: no latest fallback" bash -c '! grep -q "docker image tag darkharrbor:latest" "$1"' _ "$STUB_LOG"
+check "inspectfail: no build" bash -c '! grep -q "docker build" "$1"' _ "$STUB_LOG"
+check "inspectfail: still on release" [ "$(git -C "$live" symbolic-ref --short HEAD)" = release ]
 
 # 9. No container yet: rollback tag falls back to the existing latest image.
 live=$(setup fresh)

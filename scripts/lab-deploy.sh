@@ -36,24 +36,33 @@ target=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}') || die "no 
 if old=$(git rev-parse --verify -q 'refs/heads/main^{commit}') \
     && ! git merge-base --is-ancestor "$old" "$target"; then
     backup=main-before-deploy-${old:0:12}
-    git branch --force "$backup" "$old"
+    if existing=$(git rev-parse --verify -q "refs/heads/$backup^{commit}"); then
+        # Never move an existing backup: it may hold commits nothing else points at.
+        [ "$existing" = "$old" ] || die "branch $backup exists at $existing, not $old; leaving refs alone"
+    else
+        git branch "$backup" "$old"
+    fi
     say "local main $old is not in origin/main's history; kept it as branch $backup"
+fi
+
+# Roll back to what is actually running, not to whatever latest last pointed at. Fall back to
+# latest only when docker confirms there is no such container; any other failure stops here.
+had_previous=0
+ids=$(docker ps -aq --filter "name=^/${container}\$") || die "cannot list containers"
+if [ -n "$ids" ]; then
+    running=$(docker inspect -f '{{.Image}}' "$container") && [ -n "$running" ] \
+        || die "cannot read the image of container $container; not deploying"
+    docker image tag "$running" "$rollback" || die "cannot tag the running image $running"
+    had_previous=1
+elif docker image inspect "$image" >/dev/null 2>&1; then
+    docker image tag "$image" "$rollback"
+    had_previous=1
 fi
 
 # Fast-forward (or create) main at origin/main and check it out; the old branch keeps its commits.
 git checkout --quiet -B main "$target"
 git branch --quiet --set-upstream-to=origin/main main
 say "checkout on main at $(git rev-parse --short HEAD), tracking origin/main"
-
-# Roll back to what is actually running, not to whatever latest last pointed at.
-had_previous=0
-running=$(docker inspect -f '{{.Image}}' "$container" 2>/dev/null || true)
-if [ -n "$running" ] && docker image tag "$running" "$rollback"; then
-    had_previous=1
-elif docker image inspect "$image" >/dev/null 2>&1; then
-    docker image tag "$image" "$rollback"
-    had_previous=1
-fi
 
 restore() {
     if [ "$had_previous" = 1 ]; then
