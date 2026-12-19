@@ -165,6 +165,13 @@ type deliverySample struct {
 
 const maxStallDeliverySamples = 512
 
+// StallUnknownBitrateMinBytes is how many bytes a stream must have delivered
+// to the client before readahead-dry may declare a stall when the media
+// bitrate is unknown (NEXT #9770). Jellyfin library-scan and play-start
+// probes read the header and a little of the stream with no bitrate; a dry
+// read-ahead on those is not a playback stall.
+const StallUnknownBitrateMinBytes = 4 << 20
+
 // streamStallDetector tracks per-stream delivery throughput against bitrate and
 // read-ahead buffer exhaustion over a bounded window. All methods are safe for
 // concurrent use by the stream write loop and its in-flight stall watchdog.
@@ -174,6 +181,10 @@ type streamStallDetector struct {
 	bitrateBps int64
 	raActive   bool
 	signal     *StallSignal
+	// dryMinBytes, when >0, holds readahead-dry detection until delivered
+	// reaches it (set for unknown-bitrate streams, NEXT #9770).
+	dryMinBytes int64
+	delivered   int64
 
 	drySince      time.Time
 	lowRateSince  time.Time
@@ -236,6 +247,9 @@ func (d *streamStallDetector) RecordChunk(at time.Time, bytes int64, activeDur, 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.inFlightStart = time.Time{}
+	if bytes > 0 {
+		d.delivered += bytes
+	}
 	if activeDur < 0 {
 		activeDur = 0
 	}
@@ -269,7 +283,7 @@ func (d *streamStallDetector) recordChunkLocked(at time.Time, bytes int64, activ
 				start := at.Add(-activeDur)
 				d.drySince = start
 			}
-			if at.Sub(d.drySince) >= d.window {
+			if at.Sub(d.drySince) >= d.window && d.dryArmedLocked() {
 				if d.signal.Trigger(StallReasonReadaheadDry) {
 					return true, StallReasonReadaheadDry
 				}
@@ -323,7 +337,7 @@ func (d *streamStallDetector) CheckInFlight(at time.Time) (bool, string) {
 		return false, ""
 	}
 
-	if d.raActive && !d.drySince.IsZero() && at.Sub(d.drySince) >= d.window {
+	if d.raActive && !d.drySince.IsZero() && at.Sub(d.drySince) >= d.window && d.dryArmedLocked() {
 		if d.signal.Trigger(StallReasonReadaheadDry) {
 			return true, StallReasonReadaheadDry
 		}
@@ -375,7 +389,7 @@ func (d *streamStallDetector) TimeUntilStall(at time.Time) time.Duration {
 			best = rem
 		}
 	}
-	if d.raActive && !d.drySince.IsZero() {
+	if d.raActive && !d.drySince.IsZero() && d.dryArmedLocked() {
 		consider(d.window - at.Sub(d.drySince))
 	}
 	if d.bitrateBps > 0 {
@@ -386,6 +400,12 @@ func (d *streamStallDetector) TimeUntilStall(at time.Time) time.Duration {
 		consider(d.window - at.Sub(anchor))
 	}
 	return best
+}
+
+// dryArmedLocked reports whether readahead-dry may trigger: always for a
+// known bitrate, else only once dryMinBytes have reached the client.
+func (d *streamStallDetector) dryArmedLocked() bool {
+	return d.dryMinBytes <= 0 || d.delivered >= d.dryMinBytes
 }
 
 func (d *streamStallDetector) pruneLocked(now time.Time) {
