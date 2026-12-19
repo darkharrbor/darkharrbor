@@ -104,6 +104,12 @@ type Config struct {
 		APIToken       string
 		RequestTimeout time.Duration
 		UserAgent      string
+		// NewsAllowPasswordReset permits DarkHarrbor to reset the account's
+		// TorBox News Server password when it has no stored credential and
+		// TorBox only returns a masked one. The reset is account-wide: it
+		// breaks every other consumer of the old password (another
+		// DarkHarrbor instance, a newsreader). Default false.
+		NewsAllowPasswordReset bool
 	}
 
 	Auth struct {
@@ -140,22 +146,30 @@ type Config struct {
 		// "no metadata/swarm found" signal, not a generic stall, so it does
 		// not need the full stall timeout either. Default 5.
 		DeadSentinelGraceMin int
+		// UncachedMinSeeders is the fewest seeders an indexer must report
+		// for an uncached torrent to be offered to the arrs. A release whose
+		// indexer reports fewer is dropped from search results; one with no
+		// seeder count is kept. 0 disables the filter. Default 1.
+		UncachedMinSeeders int
 		// RequireCached enforces that ALL submissions must be cached on TorBox.
 		// When true (default), uncached grabs are rejected immediately with a
 		// clear error regardless of the governor budget. Set to false only if
 		// you deliberately want to allow uncached TorBox transfers.
 		RequireCached bool
-		// TorrentCDNCapacity bounds concurrent debrid-CDN fetch operations
-		// (playback + TS-1.4 prewarm together) admitted through the shared
-		// accountgov.Governor at once. This is NOT a provider rate limit
-		// (TorBox 429 handling and the existing per-session
-		// StreamReadaheadWorkers cap already own that) — it exists solely so
-		// prewarm (accountgov.PriorityPrewarm) and live playback
-		// (accountgov.PriorityPlayback) actually contend for something when
-		// both run at once, so LC-06's fixed priority has a real effect
-		// instead of staying dormant. Default 4 — generous enough that
-		// today's single/dual-stream playback never queues (see WORKLOG
-		// "TS-1.4"). 0 makes the class unbounded (no arbitration at all).
+		// TorrentCDNCapacity bounds concurrent debrid-CDN connections admitted
+		// through the shared accountgov.Governor at once, across EVERY /stream
+		// path: the bytes=0-0 capability probe, cached chunk fetches, the
+		// passthrough fallback, and TS-1.4 prewarm. Live playback outranks
+		// ffprobe relay probes (PriorityGrab), which outrank prewarm.
+		//
+		// 2026-10-17: the per-session StreamReadaheadWorkers cap was assumed
+		// to keep DH under the provider's limits, but it bounds each stream,
+		// not the number of streams. An arr import burst started hundreds of
+		// probe streams, the capability probe and passthrough dialled outside
+		// this governor, and TorBox's edge then dropped this host's TCP to
+		// every CDN node for hours. Default 4 -- generous enough that
+		// single/dual-stream playback never queues (see WORKLOG "TS-1.4").
+		// 0 makes the class unbounded (no arbitration at all).
 		TorrentCDNCapacity int
 		// HTTPSourceCapacity bounds concurrent HTTP-lane operations: live
 		// playback at accountgov.PriorityPlayback, D9 grab-time preflight at
@@ -243,10 +257,11 @@ type Config struct {
 		// Default 45.
 		TimeoutSec int
 		// NextEpisodeThreshold is the playback-fraction (0.0-1.0) past which
-		// NextEpisodePrewarm actually fires. Default 0.85. No current lane
-		// reaches an end-of-playback signal into this row's call sites, so
-		// this value is exercised only by deterministic tests until a future
-		// consuming row (HR5.4) wires a live playback-position signal.
+		// NextEpisodePrewarm actually fires. Default 0.85. Both consuming
+		// lanes derive the fraction from the served byte range and call in
+		// only after a clean stream: api.queueNextEpisodePrewarm (HTTP) and
+		// api.queueNextEpisodeNNTPPrewarm (NNTP, RAR-split items only, since
+		// no other NZB shape persists a per-file size to divide by).
 		NextEpisodeThreshold float64
 		// MinReadaheadWorkers / MaxReadaheadWorkers bound
 		// AdaptiveReadahead's recommendation. Defaults 1 and 4, paired with
@@ -625,12 +640,31 @@ type Config struct {
 		ReadaheadEnabled bool
 		// ReadaheadMaxSegments is the exponential window cap for prefetch.
 		ReadaheadMaxSegments int
+		// ReadaheadMaxMB bounds the readahead window of ONE stream session in
+		// declared bytes, independent of chunk size. ReadaheadMaxSegments alone
+		// is unit-less: 128 segments is ~90 MB of NNTP articles but 2 GB of
+		// 16 MB CDN windows, and every prefetched chunk is held in RAM until
+		// the write loop consumes it. <=0 disables the byte cap.
+		ReadaheadMaxMB int64
 		// MinBufferSegments is how many segments to prefetch before starting playback.
 		MinBufferSegments int
 		// TailEvict evicts readahead buffer entries behind the lookback window.
 		TailEvict bool
 		// TailLookback is the number of segments to keep behind current write position.
 		TailLookback int
+		// UnreachableOriginTTL is how long a stream origin that could not be
+		// reached at all (PERF-4's connect-level class: DNS failure, refusal,
+		// unreachable host, dial/TLS-handshake timeout) is replayed as an
+		// immediate 503 instead of paying the connect timeout again. The
+		// playback analogue of Relay.NegativeTTLMin, but far shorter, and
+		// keyed on the failed URL rather than the item: a repair or
+		// re-resolve yields a different URL and is therefore never suppressed
+		// by this. 0 disables. Default 5 minutes.
+		//
+		// It is short deliberately. A connect-level failure is usually a dead
+		// provider link but can be a transient network fault, and only the
+		// TTL bounds how long a recovered origin stays wrongly suppressed.
+		UnreachableOriginTTL time.Duration
 		// DiskCacheSizeMB is the max disk cache size in MB (disk/full modes).
 		DiskCacheSizeMB int64
 		// DiskCacheTTLMin is minutes before a disk-cached segment is evicted (disk mode).
@@ -860,6 +894,7 @@ func defaultConfig() Config {
 	cfg.Governor.WindowDays = 15
 	cfg.Governor.StallTimeoutMin = 30
 	cfg.Governor.DeadSentinelGraceMin = 5
+	cfg.Governor.UncachedMinSeeders = 1
 	cfg.Governor.SubmitBudgetMin = 15
 	cfg.Governor.RequireCached = true
 	cfg.Governor.TorrentCDNCapacity = 4
@@ -941,11 +976,13 @@ func defaultConfig() Config {
 	cfg.Cache.ReadaheadConnections = 8
 	cfg.Cache.ReadaheadEnabled = true
 	cfg.Cache.ReadaheadMaxSegments = 16
+	cfg.Cache.ReadaheadMaxMB = 256
 	cfg.Cache.MinBufferSegments = 4
 	cfg.Cache.TailEvict = true
 	cfg.Cache.TailLookback = 4
 	cfg.Cache.DiskCacheSizeMB = 2048
 	cfg.Cache.DiskCacheTTLMin = 60
+	cfg.Cache.UnreachableOriginTTL = 5 * time.Minute
 	cfg.Cache.FullEvictMode = "ttl"
 	cfg.Cache.FullEvictTTLMin = 120
 	cfg.Cache.StreamChunkSizeMB = 16
@@ -1246,6 +1283,7 @@ func applyEnv(cfg *Config) {
 	}{
 		{"HARRBOR_DISK_CACHE_SIZE_MB", &cfg.Cache.DiskCacheSizeMB},
 		{"HARRBOR_PINNED_BUDGET_MB", &cfg.Cache.PinnedBudgetMB},
+		{"HARRBOR_READAHEAD_MAX_MB", &cfg.Cache.ReadaheadMaxMB},
 		{"HARRBOR_NNTP_PREWARM_BYTES", &cfg.Prewarm.NNTPBytes},
 		{"HARRBOR_PREWARM_HOTHEAD_MB", &cfg.Prewarm.HotHeadMB},
 	} {
@@ -1265,6 +1303,7 @@ func applyEnv(cfg *Config) {
 		{"HARRBOR_HEALTHAUDIT_ENABLED", &cfg.HealthAudit.Enabled},
 		{"HARRBOR_HEALTHAUDIT_RESEARCH_ENABLED", &cfg.HealthAudit.ReSearchEnabled},
 		{"HARRBOR_GRABHEALTH_ENABLED", &cfg.GrabHealth.Enabled},
+		{"HARRBOR_TORBOX_NEWS_ALLOW_PASSWORD_RESET", &cfg.TorBox.NewsAllowPasswordReset},
 		{"HARRBOR_IDENTITYAUDIT_ENABLED", &cfg.IdentityAudit.Enabled},
 		{"HARRBOR_TORRENT_DECAYAUDIT_ENABLED", &cfg.Governor.TorrentDecayAuditEnabled},
 		{"HARRBOR_METRICS_ENABLED", &cfg.Metrics.Enabled},
@@ -1337,6 +1376,11 @@ func applyEnv(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("HARRBOR_GOVERNOR_DEAD_SENTINEL_GRACE_MIN")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			cfg.Governor.DeadSentinelGraceMin = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("HARRBOR_GOVERNOR_UNCACHED_MIN_SEEDERS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cfg.Governor.UncachedMinSeeders = n
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("HARRBOR_TORRENT_SUBMIT_BUDGET_MIN")); v != "" {
@@ -1438,6 +1482,11 @@ func applyEnv(cfg *Config) {
 	if v := strings.TrimSpace(os.Getenv("HARRBOR_RELAY_MAX_BODY_BYTES")); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 			cfg.Relay.MaxBodyBytes = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("HARRBOR_STREAM_UNREACHABLE_TTL_SEC")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cfg.Cache.UnreachableOriginTTL = time.Duration(n) * time.Second
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("HARRBOR_RELAY_NEGATIVE_TTL_MIN")); v != "" {
@@ -1578,31 +1627,51 @@ func (c *Config) Validate() error {
 	case c.Governor.TorrentKeepWarmDays < 0:
 		return errors.New("governor.torrent_keepwarm_days must be >= 0")
 	}
-	if strings.TrimSpace(c.Server.StreamSecret) == "" {
-		return errors.New("HARRBOR_STREAM_SECRET is required (min 32 chars); set in .env")
-	}
-	if len(strings.TrimSpace(c.Server.StreamSecret)) < 32 {
-		return errors.New("HARRBOR_STREAM_SECRET must be at least 32 characters")
-	}
-	if err := c.Stremio.Validate(c.Server.StreamSecret); err != nil {
-		return err
+	// The required credentials are reported together: a fresh install with
+	// none set used to fail on one per restart (stream secret, then qBit
+	// password, then SAB key -- measured 2026-10-17 on an empty instance).
+	var missing []error
+	secretOK := false
+	switch {
+	case strings.TrimSpace(c.Server.StreamSecret) == "":
+		missing = append(missing, errors.New("HARRBOR_STREAM_SECRET is required (min 32 chars); set in .env"))
+	case len(strings.TrimSpace(c.Server.StreamSecret)) < 32:
+		missing = append(missing, errors.New("HARRBOR_STREAM_SECRET must be at least 32 characters"))
+	default:
+		secretOK = true
 	}
 	if strings.TrimSpace(c.Auth.QBitPassword) == "darkharrbor" {
-		return errors.New("auth.qbit_password must not be the default value 'darkharrbor'; set HARRBOR_QBIT_PASSWORD in .env")
+		missing = append(missing, errors.New("auth.qbit_password must not be the default value 'darkharrbor'; set HARRBOR_QBIT_PASSWORD in .env"))
 	}
 	if strings.TrimSpace(c.Auth.SABAPIKey) == "darkharrbor-sab-key" {
-		return errors.New("auth.sab_api_key must not be the default value 'darkharrbor-sab-key'; set HARRBOR_SAB_API_KEY in .env")
+		missing = append(missing, errors.New("auth.sab_api_key must not be the default value 'darkharrbor-sab-key'; set HARRBOR_SAB_API_KEY in .env"))
 	}
 	if c.LaneEnabled(LaneTorBoxTorrent) || c.LaneEnabled(LaneTorBoxNZB) {
 		if err := validateSecret("torbox.api_token", c.TorBox.APIToken); err != nil {
-			return err
+			missing = append(missing, fmt.Errorf("%w (HARRBOR_TORBOX_API_TOKEN)", err))
 		}
 	}
 	if err := validateSecret("auth.qbit_password", c.Auth.QBitPassword); err != nil {
-		return err
+		missing = append(missing, fmt.Errorf("%w (HARRBOR_QBIT_PASSWORD)", err))
 	}
 	if err := validateSecret("auth.sab_api_key", c.Auth.SABAPIKey); err != nil {
-		return err
+		missing = append(missing, fmt.Errorf("%w (HARRBOR_SAB_API_KEY)", err))
+	}
+	if len(missing) > 0 {
+		if len(missing) == 1 {
+			return missing[0]
+		}
+		msgs := make([]string, len(missing))
+		for i, m := range missing {
+			msgs[i] = m.Error()
+		}
+		// One line: this is logged as a single attribute at startup.
+		return fmt.Errorf("%d required settings missing or invalid: %s", len(missing), strings.Join(msgs, "; "))
+	}
+	if secretOK {
+		if err := c.Stremio.Validate(c.Server.StreamSecret); err != nil {
+			return err
+		}
 	}
 	if err := validateCacheModes(c); err != nil {
 		return err

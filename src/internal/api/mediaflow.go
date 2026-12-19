@@ -28,14 +28,17 @@ import (
 )
 
 const (
-	mediaFlowMaxBody = 1 << 20
+	// Real AIOStreams entries carry long debrid URLs plus request/response
+	// headers (~1 KiB each, not the ~90-byte minimum), so a 1,012-URL
+	// Inception batch overran the former 1 MiB cap on 2026-10-16 and the
+	// whole title was dropped. 16 MiB fits mediaFlowMaxURLs at ~4 KiB each.
+	mediaFlowMaxBody = 16 << 20
 	// Aggregators post an entire result set in ONE call: real AIOStreams
 	// batches of 539 and 631 URLs were observed on 2026-08-16, and the
 	// former cap of 200 rejected them wholesale, so every stream for a
 	// title was discarded and playback presented as "media cannot be
-	// played". The binding bound is mediaFlowMaxBody (1 MiB), which a
-	// minimal ~90-byte entry caps near 11k URLs regardless of this value;
-	// this limit stays finite so the slice pre-allocation below is bounded.
+	// played". This limit stays finite so the slice pre-allocation below
+	// is bounded; mediaFlowMaxBody is sized to admit it.
 	mediaFlowMaxURLs          = 4096
 	mediaFlowMaxURLBytes      = 16 << 10
 	mediaFlowMaxFilenameBytes = 1 << 10
@@ -146,6 +149,12 @@ func (s *Server) handleMediaFlowGenerate(w http.ResponseWriter, r *http.Request)
 	var req mediaFlowGenerateRequest
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(&req); err != nil || len(req.URLs) == 0 {
+		if s.log != nil {
+			var tooBig *http.MaxBytesError
+			s.log.Warn("mediaflow generate: batch rejected",
+				"reason", map[bool]string{true: "body exceeds limit", false: "malformed or empty"}[errors.As(err, &tooBig)],
+				"limit_bytes", mediaFlowMaxBody, "urls", len(req.URLs))
+		}
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
@@ -180,10 +189,13 @@ func (s *Server) handleMediaFlowGenerate(w http.ResponseWriter, r *http.Request)
 	// metadata_id, present only on aggregator-owned URLs, corroborates it.
 	batchIdentity, batchBound := s.rx95.Resolve(mediaFlowBatchMetadataID(req.URLs), s.nowUTC())
 	urls := make([]string, 0, len(req.URLs))
+	var shapeOwned, shapeBound, shapePassthrough int
 	for _, candidate := range req.URLs {
 		if candidate.Endpoint != "" && candidate.Endpoint != "/proxy/stream" {
-			http.Error(w, "Bad Request", http.StatusBadRequest)
-			return
+			// Same per-slot degradation as an unproxyable destination below:
+			// one odd entry must not drop the aggregator's whole result set.
+			urls = append(urls, candidate.DestinationURL)
+			continue
 		}
 		if p := strings.TrimSpace(candidate.QueryParams["api_password"]); p != "" && !mediaFlowSecretEqual(p, s.cfg.MediaFlow.Password) {
 			http.Error(w, "Forbidden", http.StatusForbidden)
@@ -215,7 +227,12 @@ func (s *Server) handleMediaFlowGenerate(w http.ResponseWriter, r *http.Request)
 		// shapes. Emit only the NON-SECRET shape needed to establish a real
 		// correlation key -- never the destination URL itself, which carries
 		// the aggregator's encrypted store auth, and never the ticket.
-		s.logMediaFlowGenerateShape(candidate, representationID != "")
+		if s.logMediaFlowGenerateShape(candidate, representationID != "") {
+			shapeOwned++
+		}
+		if representationID != "" {
+			shapeBound++
+		}
 		if representationID == "" {
 			var err error
 			representationID, err = newMediaFlowRepresentationID()
@@ -224,7 +241,7 @@ func (s *Server) handleMediaFlowGenerate(w http.ResponseWriter, r *http.Request)
 				return
 			}
 		}
-		ticket, err := normalizeMediaFlowTicket(mediaFlowTicket{
+		raw := mediaFlowTicket{
 			Version:          mediaFlowTicketVersion,
 			RepresentationID: representationID,
 			Identity:         captureIdentity,
@@ -232,10 +249,29 @@ func (s *Server) handleMediaFlowGenerate(w http.ResponseWriter, r *http.Request)
 			Filename:         candidate.Filename,
 			RequestHeaders:   candidate.RequestHeaders,
 			ResponseHeaders:  candidate.ResponseHeaders,
-		})
+		}
+		ticket, err := normalizeMediaFlowTicket(raw)
+		if err != nil && raw.Filename != "" {
+			// The filename is cosmetic (Content-Disposition only). An
+			// aggregator result with an over-long or oddly-encoded name
+			// must not cost the stream its proxy ticket.
+			raw.Filename = ""
+			ticket, err = normalizeMediaFlowTicket(raw)
+		}
 		if err != nil {
-			http.Error(w, "Bad Request", http.StatusBadRequest)
-			return
+			// One unusable candidate previously failed the WHOLE batch with
+			// 400, and AIOStreams then dropped every stream for the title
+			// ("failed to proxy streams, removing them"). /generate_urls is
+			// positional, so answer this slot with the addon's own URL
+			// unproxied and keep the rest of the batch.
+			if s.log != nil {
+				s.log.Warn("mediaflow generate: candidate not proxyable, passing through",
+					"destination", mediaFlowDestinationHost(candidate.DestinationURL),
+					"error", httpstream.Sanitize(err))
+			}
+			urls = append(urls, candidate.DestinationURL)
+			shapePassthrough++
+			continue
 		}
 		sealed, err := sealMediaFlowTicket(s.cfg.Server.StreamSecret, ticket)
 		if err != nil {
@@ -247,6 +283,18 @@ func (s *Server) handleMediaFlowGenerate(w http.ResponseWriter, r *http.Request)
 		q.Set("d", sealed)
 		u.RawQuery = q.Encode()
 		urls = append(urls, u.String())
+	}
+	// One summary line per batch; the per-candidate shape is DEBUG. A single
+	// AIOStreams lookup sends hundreds of candidates, and logging each at
+	// INFO was the largest source of log volume (1,737 of 5,150 lines in
+	// the first 16 minutes after a restart on 2026-10-17).
+	if s.log != nil {
+		s.log.Info("mediaflow generate: batch",
+			"urls", len(req.URLs),
+			"batch_bound", batchBound,
+			"identity_bound", shapeBound,
+			"owned_prefix", shapeOwned,
+			"passthrough", shapePassthrough)
 	}
 	writeJSON(w, http.StatusOK, mediaFlowGenerateResponse{URLs: urls})
 }
@@ -263,11 +311,17 @@ func (s *Server) handleMediaFlowStream(w http.ResponseWriter, r *http.Request) {
 	}
 	ticket, err := openMediaFlowTicket(s.cfg.Server.StreamSecret, r.URL.Query().Get("d"))
 	if err != nil {
+		if s.log != nil {
+			s.log.Warn("mediaflow stream rejected", "stage", "open_ticket", "error", httpstream.Sanitize(err))
+		}
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
 	selfOrigin, err := s.unwrapMediaFlowSelfOrigin(&ticket)
 	if err != nil {
+		if s.log != nil {
+			s.log.Warn("mediaflow stream rejected", "stage", "self_origin", "error", httpstream.Sanitize(err))
+		}
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
@@ -320,6 +374,24 @@ func (s *Server) handleMediaFlowStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp, err := s.httpStreamClient().Do(upstream)
+	// First-touch resolve race: a debrid-resolving addon (e.g. Torrentio's
+	// /resolve/torbox) can answer 400/5xx while the debrid is still adding the
+	// item and succeed seconds later. Nothing has been written to the client
+	// yet, so retry once after a short pause instead of relaying a transient
+	// failure the player would surface as a dead source. Owned AIO routes are
+	// excluded: they already re-resolve through the canonical fallback.
+	if err == nil && !ownedRoute && mediaFlowTransientUpstreamStatus(resp.StatusCode) {
+		_ = resp.Body.Close()
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(mediaFlowTransientRetryDelay):
+		}
+		if retry, rerr := http.NewRequestWithContext(r.Context(), r.Method, ticket.DestinationURL, nil); rerr == nil {
+			retry.Header = upstream.Header.Clone()
+			resp, err = s.httpStreamClient().Do(retry)
+		}
+	}
 	if err != nil {
 		if ownedRoute && r.Context().Err() == nil && s.serveMediaFlowCanonicalFallback(w, r, ticket, requested) {
 			return
@@ -343,6 +415,13 @@ func (s *Server) handleMediaFlowStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 400 && s.log != nil {
+		s.log.Warn("mediaflow upstream returned error status",
+			"destination", mediaFlowDestinationHost(ticket.DestinationURL),
+			"destination_path", mediaFlowDestinationPathShape(ticket.DestinationURL),
+			"status", resp.StatusCode,
+			"owned_route", ownedRoute)
+	}
 	if resp.StatusCode == http.StatusPartialContent {
 		if err := validateMediaFlowContentRange(resp.Header.Get("Content-Range"), resp.Header.Get("Content-Length"), requested); err != nil {
 			if ownedRoute && s.serveMediaFlowCanonicalFallback(w, r, ticket, requested) {
@@ -495,9 +574,12 @@ func (s *Server) handleMediaFlowStream(w http.ResponseWriter, r *http.Request) {
 // metadataId segment, which AIOStreams computes as a hash of its own metadata
 // object and which is therefore not a secret. The correlation key for RX-9.5
 // must be derived from THIS, not from an assumed URL shape.
-func (s *Server) logMediaFlowGenerateShape(candidate mediaFlowURLRequest, identityParsed bool) {
+//
+// It logs at DEBUG and reports whether the candidate carried the aggregator's
+// owned playback prefix, for the per-batch INFO summary.
+func (s *Server) logMediaFlowGenerateShape(candidate mediaFlowURLRequest, identityParsed bool) bool {
 	if s == nil || s.log == nil {
-		return
+		return false
 	}
 	host, segCount, metadataID, ownedPrefix := "", 0, "", false
 	if u, err := httpstream.ValidateURL(candidate.DestinationURL); err == nil {
@@ -512,7 +594,7 @@ func (s *Server) logMediaFlowGenerateShape(candidate mediaFlowURLRequest, identi
 			}
 		}
 	}
-	s.log.Info("rx95: generate_urls shape",
+	s.log.Debug("rx95: generate_urls shape",
 		"dest_host", host,
 		"owned_prefix", ownedPrefix,
 		"path_segments", segCount,
@@ -521,6 +603,7 @@ func (s *Server) logMediaFlowGenerateShape(candidate mediaFlowURLRequest, identi
 		"identity_parsed", identityParsed,
 		"request_header_keys", len(candidate.RequestHeaders),
 		"query_param_keys", len(candidate.QueryParams))
+	return ownedPrefix
 }
 
 func newMediaFlowRepresentationID() (string, error) {
@@ -942,4 +1025,32 @@ func copyMediaFlowResponseHeaders(dst, src http.Header) {
 			dst.Set(name, value)
 		}
 	}
+}
+
+// mediaFlowDestinationPathShape returns the first two path segments of a
+// destination URL for diagnostics, never the query (which may carry signed
+// material) nor deeper segments (which may carry tokens).
+func mediaFlowDestinationPathShape(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) > 2 {
+		parts = parts[:2]
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+// mediaFlowTransientRetryDelay is the pause before the single retry of a
+// transient upstream status (first-touch debrid resolve race).
+var mediaFlowTransientRetryDelay = 3 * time.Second
+
+func mediaFlowTransientUpstreamStatus(code int) bool {
+	switch code {
+	case http.StatusBadRequest, http.StatusTooManyRequests, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
 }
