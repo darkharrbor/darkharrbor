@@ -21,7 +21,7 @@ func TestStallDetector_LowThroughputTriggersAfterWindow(t *testing.T) {
 	t0 := time.Date(2026, 12, 18, 20, 0, 0, 0, time.UTC)
 
 	// 1 MB in 1s = 8 Mbit/s (< 80 Mbit/s), but only 1s elapsed -> not stalled yet.
-	if triggered, _ := d.RecordChunk(t0.Add(1*time.Second), 1_000_000, 1*time.Second, false, false, 0, true); triggered {
+	if triggered, _ := d.RecordChunk(t0.Add(1*time.Second), 1_000_000, 1*time.Second, 0, false, false, 0, true); triggered {
 		t.Fatal("should not trigger before StallWindow elapses")
 	}
 	if sig.Stalled() {
@@ -29,12 +29,12 @@ func TestStallDetector_LowThroughputTriggersAfterWindow(t *testing.T) {
 	}
 
 	// Second 1 MB in 1s -> 2s elapsed, still < 3s.
-	if triggered, _ := d.RecordChunk(t0.Add(2*time.Second), 1_000_000, 1*time.Second, false, false, 0, true); triggered {
+	if triggered, _ := d.RecordChunk(t0.Add(2*time.Second), 1_000_000, 1*time.Second, 0, false, false, 0, true); triggered {
 		t.Fatal("should not trigger at 2s")
 	}
 
 	// Third 1 MB in 1s -> 3s elapsed below bitrate -> triggers low_throughput.
-	triggered, reason := d.RecordChunk(t0.Add(3*time.Second), 1_000_000, 1*time.Second, false, false, 0, true)
+	triggered, reason := d.RecordChunk(t0.Add(3*time.Second), 1_000_000, 1*time.Second, 0, false, false, 0, true)
 	if !triggered || reason != StallReasonLowThroughput {
 		t.Fatalf("triggered=%v reason=%q, want true/%q", triggered, reason, StallReasonLowThroughput)
 	}
@@ -56,7 +56,7 @@ func TestStallDetector_PausedClientWriteDoesNotFalseTrigger(t *testing.T) {
 	// Player pauses 1s per chunk inside w.Write, but active fetch time is only 10ms
 	// for 1 MB (800 Mbit/s >> 80 Mbit/s), and readahead buffer has chunks ahead.
 	for i := 1; i <= 6; i++ {
-		if triggered, reason := d.RecordChunk(t0.Add(time.Duration(i)*time.Second), 1_000_000, 10*time.Millisecond, true, false, 4, true); triggered {
+		if triggered, reason := d.RecordChunk(t0.Add(time.Duration(i)*time.Second), 1_000_000, 10*time.Millisecond, 0, true, false, 4, true); triggered {
 			t.Fatalf("unexpected false stall at step %d: %s", i, reason)
 		}
 	}
@@ -71,10 +71,10 @@ func TestStallDetector_DiskHitResetsDryAndThroughputState(t *testing.T) {
 	t0 := time.Date(2026, 12, 18, 20, 0, 0, 0, time.UTC)
 
 	// Two seconds of dry misses, then a fast local disk hit resets the window.
-	d.RecordChunk(t0.Add(2*time.Second), 500_000, 2*time.Second, false, false, 0, true)
-	d.RecordChunk(t0.Add(2100*time.Millisecond), 500_000, 1*time.Millisecond, false, true, 0, true)
+	d.RecordChunk(t0.Add(2*time.Second), 500_000, 2*time.Second, 0, false, false, 0, true)
+	d.RecordChunk(t0.Add(2100*time.Millisecond), 500_000, 1*time.Millisecond, 0, false, true, 0, true)
 	// Another 2 seconds of misses should still be < 3s since the reset.
-	if triggered, reason := d.RecordChunk(t0.Add(4100*time.Millisecond), 500_000, 2*time.Second, false, false, 0, true); triggered {
+	if triggered, reason := d.RecordChunk(t0.Add(4100*time.Millisecond), 500_000, 2*time.Second, 0, false, false, 0, true); triggered {
 		t.Fatalf("unexpected stall after disk hit reset: %s", reason)
 	}
 }
@@ -85,15 +85,15 @@ func TestStallDetector_ReadaheadDryTriggersWithoutBitrate(t *testing.T) {
 	d := newStreamStallDetector(3*time.Second, 0, true, sig)
 	t0 := time.Date(2026, 12, 18, 20, 0, 0, 0, time.UTC)
 
-	d.RecordChunk(t0.Add(1*time.Second), 500_000, 1*time.Second, false, false, 0, true)
+	d.RecordChunk(t0.Add(1*time.Second), 500_000, 1*time.Second, 0, false, false, 0, true)
 	if sig.Stalled() {
 		t.Fatal("should not trigger at 1s")
 	}
 	// A healthy readahead hit with buffer ahead clears drySince.
-	d.RecordChunk(t0.Add(2*time.Second), 500_000, 1*time.Millisecond, true, false, 3, true)
+	d.RecordChunk(t0.Add(2*time.Second), 500_000, 1*time.Millisecond, 0, true, false, 3, true)
 	// Now sustain misses for 3s.
 	d.BeginWait(t0.Add(2500*time.Millisecond), true)
-	if triggered, _ := d.CheckInFlight(t0.Add(4*time.Second)); triggered {
+	if triggered, _ := d.CheckInFlight(t0.Add(4 * time.Second)); triggered {
 		t.Fatal("should not trigger at 1.5s dry")
 	}
 	triggered, reason := d.CheckInFlight(t0.Add(5500 * time.Millisecond))
@@ -335,5 +335,116 @@ func TestStreamStall_AbstainsCrossLaneOnInexactMidFileOffset(t *testing.T) {
 	}
 	if fallbackCalls.Load() != 0 {
 		t.Fatalf("fallbackCalls = %d, want 0 for inexact mid-file offset after emitted > 0", fallbackCalls.Load())
+	}
+}
+
+// REVIEW #8749 finding 2: a playback follower that joins a fetch led by a
+// signal-less caller (prewarm) must still be able to make that outstanding
+// fetch see its stall.
+func TestFetchCoalesced_FollowerStallReachesSignallessLeader(t *testing.T) {
+	cache := New(Config{
+		DiskCachePath:   t.TempDir(),
+		DiskCacheSizeMB: 8,
+		StallWindow:     time.Second,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer cache.Close()
+
+	want := []byte("secondary-provider-bytes")
+	fetchStarted := make(chan struct{})
+	src := &stallTestSource{
+		key:    "coalesced-stall",
+		chunks: [][]byte{want},
+		fetchFn: func(ctx context.Context, ref ChunkRef, class FetchClass) ([]byte, error) {
+			close(fetchStarted)
+			sig := StallSignalFromContext(ctx)
+			if sig == nil {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			select {
+			case <-sig.Done(): // the secondary provider wins once stalled
+				return append([]byte(nil), want...), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
+	ref := src.Chunks()[0]
+	key := cache.payloadKey(src, ref)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	leaderDone := make(chan error, 1)
+	go func() { // prewarm leader: no StallSignal
+		_, err, _ := cache.fetchCoalesced(ctx, src, ref, key, FetchReadahead)
+		leaderDone <- err
+	}()
+	<-fetchStarted
+
+	followerSig := NewStallSignal()
+	followerCtx := WithStallSignal(ctx, followerSig)
+	followerDone := make(chan []byte, 1)
+	go func() {
+		data, err, _ := cache.fetchCoalesced(followerCtx, src, ref, key, FetchDemand)
+		if err != nil {
+			t.Errorf("follower: %v", err)
+		}
+		followerDone <- data
+	}()
+	for cache.coalescedJoins.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	followerSig.Trigger(StallReasonLowThroughput)
+
+	select {
+	case got := <-followerDone:
+		if !bytes.Equal(got, want) {
+			t.Fatalf("follower got %q, want %q", got, want)
+		}
+	case <-ctx.Done():
+		t.Fatal("follower stall never reached the in-flight leader fetch")
+	}
+	if err := <-leaderDone; err != nil {
+		t.Fatalf("leader: %v", err)
+	}
+}
+
+// REVIEW #8749 finding 1: a fast upstream with a client whose Write blocks
+// longer than the window must never trigger a dry-buffer (or low-rate)
+// stall, on this chunk or on the next one.
+func TestStallDetector_BlockedClientWriteNeverCountsAsDry(t *testing.T) {
+	sig := NewStallSignal()
+	d := newStreamStallDetector(3*time.Second, 80_000_000, true, sig)
+	t0 := time.Unix(1_000_000, 0)
+
+	// Chunk 1: demand miss at t0, upstream returns 1 MB in 10ms, client
+	// Write blocks 4s.
+	d.BeginWait(t0, true)
+	if triggered, reason := d.RecordChunk(t0.Add(4010*time.Millisecond), 1_000_000, 10*time.Millisecond, 4*time.Second, false, false, 0, true); triggered {
+		t.Fatalf("chunk 1 triggered %q on a paused client", reason)
+	}
+	// Chunk 2: another fast miss right after the write returns.
+	d.BeginWait(t0.Add(4010*time.Millisecond), true)
+	if triggered, reason := d.CheckInFlight(t0.Add(4015 * time.Millisecond)); triggered {
+		t.Fatalf("in-flight check triggered %q on a paused client", reason)
+	}
+	if triggered, reason := d.RecordChunk(t0.Add(4020*time.Millisecond), 1_000_000, 10*time.Millisecond, 0, false, false, 0, true); triggered {
+		t.Fatalf("chunk 2 triggered %q on a paused client", reason)
+	}
+	if sig.Stalled() {
+		t.Fatal("signal stalled on a paused client with a fast source")
+	}
+
+	// A genuinely dry upstream still trips: misses that each take 1.1s of
+	// upstream time cross the 3s window on the third chunk.
+	at := t0.Add(4020 * time.Millisecond)
+	var fired bool
+	for i := 0; i < 3 && !fired; i++ {
+		d.BeginWait(at, true)
+		at = at.Add(1100 * time.Millisecond)
+		fired, _ = d.RecordChunk(at, 1_000_000, 1100*time.Millisecond, 0, false, false, 0, true)
+	}
+	if !fired {
+		t.Fatal("a genuinely dry upstream must still trigger")
 	}
 }

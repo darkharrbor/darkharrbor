@@ -28,6 +28,7 @@ package api
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -538,19 +539,44 @@ func (c *cdnChunkSource) fetchWithStallFailover(ctx context.Context, stall *rang
 			return
 		}
 		altCh = make(chan fetchRes, 1)
+		// Alternate debrid providers and hash-proven cross-lane recovery
+		// are independent: race them so a hung alternate can never hold
+		// back a verified copy that is ready now. The first success wins
+		// and cancels the other; if both fail, report unavailable (or the
+		// caller's cancellation).
+		recCtx, recCancel := context.WithCancel(raceCtx)
+		recCh := make(chan fetchRes, 2)
 		go func() {
-			if d, ok := c.tryAltProviders(raceCtx, start, end, true); ok {
-				altCh <- fetchRes{data: d}
+			if d, ok := c.tryAltProviders(recCtx, start, end, true); ok {
+				recCh <- fetchRes{data: d}
 				return
 			}
-			if d, ok, err := c.tryCrossLane(raceCtx, start, end, ref.Size); ok {
-				altCh <- fetchRes{data: d}
+			recCh <- fetchRes{err: rangecache.ErrStallFallbackUnavailable}
+		}()
+		go func() {
+			if d, ok, err := c.tryCrossLane(recCtx, start, end, ref.Size); ok {
+				recCh <- fetchRes{data: d}
 				return
 			} else if err != nil {
-				altCh <- fetchRes{err: err}
+				recCh <- fetchRes{err: err}
 				return
 			}
-			altCh <- fetchRes{err: rangecache.ErrStallFallbackUnavailable}
+			recCh <- fetchRes{err: rangecache.ErrStallFallbackUnavailable}
+		}()
+		go func() {
+			defer recCancel()
+			var last error = rangecache.ErrStallFallbackUnavailable
+			for i := 0; i < 2; i++ {
+				r := <-recCh
+				if r.err == nil {
+					altCh <- r
+					return
+				}
+				if !errors.Is(r.err, rangecache.ErrStallFallbackUnavailable) {
+					last = r.err
+				}
+			}
+			altCh <- fetchRes{err: last}
 		}()
 	}
 

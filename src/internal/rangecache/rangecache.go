@@ -1005,7 +1005,7 @@ func (c *Cache) stream(
 
 		iterEnd := c.now()
 		activeDur := iterEnd.Sub(iterStart) - writeDur
-		if triggered, reason := detector.RecordChunk(iterEnd, int64(writtenLen), activeDur, hit, fromDisk, bufRemaining, workIdx+1 < len(work)); triggered {
+		if triggered, reason := detector.RecordChunk(iterEnd, int64(writtenLen), activeDur, writeDur, hit, fromDisk, bufRemaining, workIdx+1 < len(work)); triggered {
 			onStall(reason)
 		}
 

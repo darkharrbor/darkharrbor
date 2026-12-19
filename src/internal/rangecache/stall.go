@@ -222,10 +222,14 @@ func (d *streamStallDetector) EndWait() {
 }
 
 // RecordChunk records one delivered chunk and returns (true, reason) if this
-// observation transitioned the stream into the stalled state.
-// activeDur is the chunk's delivery duration excluding time blocked in w.Write
-// (so a paused/slow player never triggers a false stall).
-func (d *streamStallDetector) RecordChunk(at time.Time, bytes int64, activeDur time.Duration, hit bool, fromDisk bool, bufRemaining int, hasMore bool) (bool, string) {
+// observation transitioned the stream into the stalled state. at is the end
+// of the chunk's iteration; clientDur is the part of it spent blocked in the
+// client's w.Write; activeDur is the upstream part (excluding clientDur).
+// Client time never counts toward a stall: the chunk is judged as of the
+// moment its bytes were ready (at - clientDur), and every running stall
+// clock (dry, low-rate) is then moved forward by clientDur, so a paused or
+// slow player never triggers a false stall however long it blocks.
+func (d *streamStallDetector) RecordChunk(at time.Time, bytes int64, activeDur, clientDur time.Duration, hit bool, fromDisk bool, bufRemaining int, hasMore bool) (bool, string) {
 	if d == nil {
 		return false, ""
 	}
@@ -235,6 +239,22 @@ func (d *streamStallDetector) RecordChunk(at time.Time, bytes int64, activeDur t
 	if activeDur < 0 {
 		activeDur = 0
 	}
+	if clientDur < 0 {
+		clientDur = 0
+	}
+	triggered, reason := d.recordChunkLocked(at.Add(-clientDur), bytes, activeDur, hit, fromDisk, bufRemaining, hasMore)
+	if clientDur > 0 {
+		if !d.drySince.IsZero() {
+			d.drySince = d.drySince.Add(clientDur)
+		}
+		if !d.lowRateSince.IsZero() {
+			d.lowRateSince = d.lowRateSince.Add(clientDur)
+		}
+	}
+	return triggered, reason
+}
+
+func (d *streamStallDetector) recordChunkLocked(at time.Time, bytes int64, activeDur time.Duration, hit bool, fromDisk bool, bufRemaining int, hasMore bool) (bool, string) {
 
 	if d.raActive {
 		switch {

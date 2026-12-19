@@ -119,3 +119,58 @@ func TestCDNStreamStall_FailsOverToAltProviderAndAdopts(t *testing.T) {
 		t.Fatal("expected alternate provider to be marked stallAdopted")
 	}
 }
+
+// REVIEW #8749 finding 3: a hung alternate debrid provider must not hold back
+// a hash-proven cross-lane copy that is available immediately.
+func TestCDNStreamStall_HungAltProviderDoesNotBlockCrossLane(t *testing.T) {
+	payload := bytes.Repeat([]byte("cdn-xlane-payload-"), 256) // 4608 bytes
+
+	primaryGate := make(chan struct{})
+	defer close(primaryGate)
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-primaryGate:
+		case <-r.Context().Done():
+		}
+	}))
+	defer primarySrv.Close()
+
+	src := makeCDNSourceFromCache(primarySrv.URL, 1536, int64(len(payload)), "video/x-matroska", nil)
+	src.key = "torrent|stall-xlane-item"
+	src.bitrateBps = 77_000_000
+	src.log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	src.altCandidates = []altProviderCandidate{{
+		name: "hung-alt",
+		confirm: func(ctx context.Context) (cdnReResolver, error) {
+			<-ctx.Done() // hangs until the request deadline or cancel
+			return nil, ctx.Err()
+		},
+	}}
+	var crossLaneCalls atomic.Int32
+	src.crossLaneRecover = func(ctx context.Context, start, end int64) (torrentCrossLaneResult, error) {
+		crossLaneCalls.Add(1)
+		data := append([]byte(nil), payload[start:end+1]...)
+		return torrentCrossLaneResult{data: data, blocks: 1, bytes: int64(len(data))}, nil
+	}
+
+	cache := rangecache.New(rangecache.Config{
+		ReadaheadEnabled: false,
+		DiskCachePath:    t.TempDir(),
+		DiskCacheSizeMB:  8,
+		StallWindow:      60 * time.Millisecond,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer cache.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	rec := httptest.NewRecorder()
+	if err := cache.Stream(ctx, src, rangecache.ModeNone, int64(len(payload)), rec, "", 1); err != nil {
+		t.Fatalf("Stream error: %v (cross-lane calls %d)", err, crossLaneCalls.Load())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload) {
+		t.Fatalf("streamed bytes mismatch: got %d, want %d", rec.Body.Len(), len(payload))
+	}
+	if crossLaneCalls.Load() < 1 {
+		t.Fatal("cross-lane recovery never ran")
+	}
+}
