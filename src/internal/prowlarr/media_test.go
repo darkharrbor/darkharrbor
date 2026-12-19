@@ -48,6 +48,8 @@ func TestMediaIndexerIDs(t *testing.T) {
 		want      []int
 	}{
 		{"allowlist verbatim", []int{9, 8}, "darkharrbor-media", CatAudio, []int{9, 8}},
+		{"allowlist never keeps DH", []int{5, 2}, "", CatAudio, []int{2}},
+		{"allowlist of only DH searches nothing", []int{5}, "", CatAudio, []int{}},
 		{"audio by caps skips tv, disabled and DH", nil, "", CatAudio, []int{2}},
 		{"books by caps", nil, "", CatBooks, []int{3}},
 		{"tag is case-insensitive, enabled only, never DH", nil, "darkharrbor-media", CatAudio, []int{6}},
@@ -57,6 +59,13 @@ func TestMediaIndexerIDs(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s: got %v err %v, want %v", c.name, got, err, c.want)
 		}
+	}
+}
+
+func TestMediaIndexerIDsAllowlistWithoutSelfURLIsVerbatim(t *testing.T) {
+	got, err := fakeProwlarr(t).MediaIndexerIDs(context.Background(), "", []int{5, 2}, "", CatAudio)
+	if err != nil || !reflect.DeepEqual(got, []int{5, 2}) {
+		t.Fatalf("got %v err %v, want [5 2]", got, err)
 	}
 }
 

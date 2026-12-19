@@ -75,17 +75,35 @@ func FindTag(tags []Tag, label string) (int, bool) {
 
 // MediaIndexerIDs resolves the indexers for a music or book search, never
 // DH's own indexer (loop-safety) and never a disabled one:
-//   - allowlist non-empty: returned verbatim, like FanoutIndexerIDs;
+//   - allowlist non-empty: returned in order, like FanoutIndexerIDs, except
+//     DH's own indexer when selfBaseURL is set (an explicit ID never makes
+//     the lane search its own feed);
 //   - tagLabel set: enabled indexers carrying that Prowlarr tag;
 //   - otherwise: enabled indexers whose capabilities list a category of the
 //     requested family, so TV/movie-only indexers are not queried.
 func (c *Client) MediaIndexerIDs(ctx context.Context, selfBaseURL string, allowlist []int, tagLabel string, family int) ([]int, error) {
-	if len(allowlist) > 0 {
+	selfHost := hostOf(selfBaseURL)
+	if len(allowlist) > 0 && selfHost == "" {
 		return allowlist, nil
 	}
 	idxs, err := c.indexers(ctx)
 	if err != nil {
 		return nil, outcome.Transient(err)
+	}
+	if len(allowlist) > 0 {
+		self := map[int]bool{}
+		for _, ix := range idxs {
+			if ix.matchesHost(selfHost) {
+				self[ix.ID] = true
+			}
+		}
+		out := make([]int, 0, len(allowlist))
+		for _, id := range allowlist {
+			if !self[id] {
+				out = append(out, id)
+			}
+		}
+		return out, nil
 	}
 	tagID := 0
 	if strings.TrimSpace(tagLabel) != "" {
@@ -99,7 +117,6 @@ func (c *Client) MediaIndexerIDs(ctx context.Context, selfBaseURL string, allowl
 		}
 		tagID = id
 	}
-	selfHost := hostOf(selfBaseURL)
 	out := make([]int, 0, len(idxs))
 	for _, ix := range idxs {
 		if !ix.Enable || (selfHost != "" && ix.matchesHost(selfHost)) {
