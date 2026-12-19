@@ -33,6 +33,7 @@ var tuningKeys = map[string]bool{
 	"HARRBOR_FULL_EVICT_MODE":                   true,
 	"HARRBOR_FULL_EVICT_TTL_MIN":                true,
 	"HARRBOR_READAHEAD_MAX_SEGMENTS":            true,
+	"HARRBOR_READAHEAD_MAX_MB":                  true,
 	"HARRBOR_STREAM_CHUNK_SIZE_MB":              true,
 	"HARRBOR_STREAM_MIN_BUFFER_SEGMENTS":        true,
 	"HARRBOR_STREAM_READAHEAD_WORKERS":          true,
@@ -48,6 +49,7 @@ var tuningKeys = map[string]bool{
 	"HARRBOR_GOVERNOR_UNCACHED_BUDGET":          true,
 	"HARRBOR_GOVERNOR_STALL_TIMEOUT_MIN":        true,
 	"HARRBOR_GOVERNOR_DEAD_SENTINEL_GRACE_MIN":  true,
+	"HARRBOR_GOVERNOR_UNCACHED_MIN_SEEDERS":     true,
 	"HARRBOR_TORRENT_SUBMIT_BUDGET_MIN":         true,
 	"HARRBOR_TORRENT_KEEPWARM_DAYS":             true,
 	"HARRBOR_SUPPRESSION_TTL_HOURS":             true,
@@ -73,6 +75,7 @@ var tuningKeys = map[string]bool{
 	"HARRBOR_TOPOLOGY_ACHIEVED_STALENESS_HOURS": true,
 	"HARRBOR_MEDIAFLOW_PUBLIC_IP":               true,
 	"HARRBOR_MEDIAFLOW_BASE_URL":                true,
+	"HARRBOR_PROWLARR_MEDIA_TAG":                true,
 }
 
 var providerTuningSuffixes = []string{
@@ -249,6 +252,8 @@ func ValidateTuning(values map[string]string) error {
 			if _, err := url.Parse(value); err != nil {
 				return fmt.Errorf("%s must be a valid absolute URL", key)
 			}
+		case "HARRBOR_PROWLARR_MEDIA_TAG":
+			// A Prowlarr tag label; the empty and multi-line checks above apply.
 		case "HARRBOR_STREMIO_EDGE_MODE":
 			if !ValidStremioEdgeMode(value) {
 				return fmt.Errorf("%s must be one of internal|lan|tailscale|custom|funnel", key)
@@ -431,6 +436,10 @@ func applyTuning(cfg *Config, values map[string]string) {
 	if value := values["HARRBOR_MEDIAFLOW_BASE_URL"]; value != "" {
 		cfg.MediaFlow.BaseURL = value
 	}
+	if value := values["HARRBOR_PROWLARR_MEDIA_TAG"]; value != "" {
+		// Saved by `darkharrbor prowlarr-media-tag` (NEXT #9101).
+		cfg.Prowlarr.MediaTag = value
+	}
 	if value := values["HARRBOR_BACKUP_ENABLED"]; value != "" {
 		cfg.Backup.Enabled, _ = strconv.ParseBool(value)
 	}
@@ -470,6 +479,9 @@ func applyTuning(cfg *Config, values map[string]string) {
 	if value, ok := tuningInt(values, "HARRBOR_READAHEAD_MAX_SEGMENTS"); ok {
 		cfg.Cache.ReadaheadMaxSegments = value
 	}
+	if value, ok := tuningInt(values, "HARRBOR_READAHEAD_MAX_MB"); ok {
+		cfg.Cache.ReadaheadMaxMB = int64(value)
+	}
 	if value, ok := tuningInt(values, "HARRBOR_STREAM_CHUNK_SIZE_MB"); ok {
 		cfg.Cache.StreamChunkSizeMB = value
 	}
@@ -505,6 +517,9 @@ func applyTuning(cfg *Config, values map[string]string) {
 	}
 	if value, ok := tuningInt(values, "HARRBOR_GOVERNOR_DEAD_SENTINEL_GRACE_MIN"); ok {
 		cfg.Governor.DeadSentinelGraceMin = value
+	}
+	if value, ok := tuningInt(values, "HARRBOR_GOVERNOR_UNCACHED_MIN_SEEDERS"); ok && value >= 0 {
+		cfg.Governor.UncachedMinSeeders = value
 	}
 	if value, ok := tuningInt(values, "HARRBOR_TORRENT_SUBMIT_BUDGET_MIN"); ok {
 		cfg.Governor.SubmitBudgetMin = value

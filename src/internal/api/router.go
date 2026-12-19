@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base32"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"log/slog"
 	"mime/multipart"
 	"net/http"
+	"net/http/pprof"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -195,6 +197,14 @@ type Server struct {
 	// nextEpisodePrewarmed is HR5.4's bounded process-local reservation set.
 	// It prevents a completed episode from scheduling duplicate predictive
 	// work while leaving the shared experience service as the sole prewarmer.
+	// PERF-4: connect-level stream-origin failures, keyed by hashed URL, so a
+	// dead provider link fails fast instead of re-paying the connect timeout
+	// on every range request of every attempt. Insertion-ordered and bounded
+	// like the other ephemeral caches; expired entries swept by SweepCaches.
+	unreachableMu      sync.Mutex
+	unreachableOrigins map[string]time.Time
+	unreachableOrder   []string
+
 	nextEpisodeMu        sync.Mutex
 	nextEpisodePrewarmed map[string]struct{}
 	nextEpisodeOrder     []string
@@ -215,6 +225,9 @@ type Server struct {
 	// torrentCDNScores is TS-2.3's lane-scoped bounded passive CDN-node
 	// evidence owner. It deliberately does not share identities with HTTP.
 	torrentCDNScores *httpstream.OriginScorer
+	// cdnBreaker is the provider-wide torrent-CDN circuit breaker (see
+	// cdnbreaker.go). Nil-safe.
+	cdnBreaker *cdnBreaker
 	// arrRefresh (TS-4.1) is the optional immediate arr-refresh convenience
 	// fired after a repair chain's terminal blacklist step. Nil-safe: an
 	// unset notifier just skips the convenience refresh.
@@ -370,6 +383,85 @@ func trimInsertionCache[V any](cache map[string]V, order *[]string) int {
 
 // resolveEntryFor returns the cached entry for (itemID, fileID) if it exists
 // and is younger than resolveTTL; otherwise returns nil.
+// unreachableOriginKey hashes a stream URL into a stable, secret-free cache
+// key. The URL carries provider tokens, so it is never stored, logged, or
+// compared in the clear (DG-04, HS-1.9) -- the same hashed-source convention
+// HR7.4's health scorer already uses for its own per-source entries.
+func unreachableOriginKey(cdnURL string) string {
+	sum := sha256.Sum256([]byte(cdnURL))
+	return hex.EncodeToString(sum[:8])
+}
+
+// originRecentlyUnreachable reports whether this exact URL failed at the
+// connect level within the configured TTL, so a fresh attempt would only pay
+// the same connect timeout again. A media player issues several range
+// requests per play, so without this a single click on a dead item pays that
+// timeout once per request.
+func (s *Server) originRecentlyUnreachable(cdnURL string) bool {
+	ttl := s.unreachableTTL()
+	if ttl <= 0 {
+		return false
+	}
+	key := unreachableOriginKey(cdnURL)
+	s.unreachableMu.Lock()
+	defer s.unreachableMu.Unlock()
+	at, ok := s.unreachableOrigins[key]
+	if !ok {
+		return false
+	}
+	if time.Since(at) > ttl {
+		delete(s.unreachableOrigins, key)
+		return false
+	}
+	return true
+}
+
+// noteOriginUnreachable records a connect-level failure against this URL.
+func (s *Server) noteOriginUnreachable(cdnURL string) {
+	if s.unreachableTTL() <= 0 {
+		return
+	}
+	key := unreachableOriginKey(cdnURL)
+	s.unreachableMu.Lock()
+	defer s.unreachableMu.Unlock()
+	if s.unreachableOrigins == nil {
+		s.unreachableOrigins = make(map[string]time.Time)
+	}
+	if _, exists := s.unreachableOrigins[key]; !exists {
+		s.unreachableOrder = append(s.unreachableOrder, key)
+	}
+	s.unreachableOrigins[key] = time.Now()
+	trimInsertionCache(s.unreachableOrigins, &s.unreachableOrder)
+}
+
+// clearOriginUnreachable forgets a URL that has just answered, so a recovered
+// origin is never held down by a stale entry.
+func (s *Server) clearOriginUnreachable(cdnURL string) {
+	key := unreachableOriginKey(cdnURL)
+	s.unreachableMu.Lock()
+	defer s.unreachableMu.Unlock()
+	delete(s.unreachableOrigins, key)
+}
+
+func (s *Server) unreachableTTL() time.Duration {
+	if s == nil || s.cfg == nil {
+		return 0
+	}
+	return s.cfg.Cache.UnreachableOriginTTL
+}
+
+// passthroughWouldReuseURL reports whether the legacy passthrough path would
+// re-request probedURL rather than a fresher one. It deliberately mirrors the
+// passthrough's own "capability probing may have reresolved to a fresh node"
+// lookup below, so PERF-4's skip can never discard an attempt that would in
+// fact have gone somewhere new.
+func (s *Server) passthroughWouldReuseURL(itemID, fileID, probedURL string) bool {
+	if cached := s.resolveEntryFor(itemID, fileID); cached != nil {
+		return cached.cdnURL == probedURL
+	}
+	return true
+}
+
 func (s *Server) resolveEntryFor(itemID, fileID string) *resolveCacheEntry {
 	v, ok := s.resolveCache.Load(resolveKey(itemID, fileID))
 	if !ok {
@@ -472,6 +564,17 @@ func (s *Server) SweepCaches() int {
 	}
 	s.lastPlayedMu.Unlock()
 
+	if ttl := s.unreachableTTL(); ttl > 0 {
+		s.unreachableMu.Lock()
+		for key, at := range s.unreachableOrigins {
+			if now.Sub(at) > ttl {
+				delete(s.unreachableOrigins, key)
+				removed++
+			}
+		}
+		s.unreachableMu.Unlock()
+	}
+
 	return removed
 }
 
@@ -565,6 +668,10 @@ func NewServerWithContext(parent context.Context, cfg *config.Config, log *slog.
 	var prowlarrClient *prowlarr.Client
 	if cfg.SelectionMode() {
 		prowlarrClient = prowlarr.New(cfg.Prowlarr.BaseURL, cfg.Prowlarr.APIKey, cfg.TorBox.UserAgent, 90*time.Second, log)
+		if st != nil {
+			limits, _ := cfg.SourceDailyLimits() // validated at startup
+			prowlarrClient.SetSourceBudget(st, limits)
+		}
 		log.Info("selection mode enabled (cache-aware meta-indexer over Prowlarr)")
 	}
 	srv := &Server{
@@ -613,6 +720,7 @@ func NewServerWithContext(parent context.Context, cfg *config.Config, log *slog.
 	}
 	srv.httpOriginScores = httpstream.NewOriginScorer(srv.nowUTC)
 	srv.torrentCDNScores = httpstream.NewOriginScorer(srv.nowUTC)
+	srv.cdnBreaker = newCDNBreaker(srv.nowUTC)
 	srv.repairState = newRepairState()
 	srv.decayAuditState = newDecayAuditState()
 	srv.httpSelfHeal = newHTTPSelfHealState(srv.nowUTC)
@@ -842,6 +950,8 @@ func (s *Server) Router() http.Handler {
 	mux.Handle("/api/v1/identity-audit/run", postOnly(http.HandlerFunc(s.handleIdentityAuditRun)))
 	mux.Handle("/api/v1/identity-audit/findings", getOnly(http.HandlerFunc(s.handleIdentityAuditFindings)))
 	mux.Handle("/api/v1/reactive/promote", postOnly(s.qbitProtected(http.HandlerFunc(s.handleReactivePromote))))
+	mux.Handle("/api/v1/music/materialize", postOnly(s.qbitProtected(http.HandlerFunc(s.handleMusicMaterialize))))
+	mux.Handle("/api/v1/music/youtube/search", getOnly(s.qbitProtected(http.HandlerFunc(s.handleMusicYouTubeSearch))))
 
 	// OBS-01: Prometheus metrics plus the per-item error-journal exposure.
 	// Metrics.Enabled gates route registration only (default true); there
@@ -850,6 +960,16 @@ func (s *Server) Router() http.Handler {
 		mux.Handle("/metrics", getOnly(http.HandlerFunc(s.handleMetrics)))
 	}
 	mux.Handle("/api/v1/error-journal/{item_id}", getOnly(http.HandlerFunc(s.handleErrorJournal)))
+	// Opt-in Go runtime profiling on the primary (arr-network) listener only,
+	// for memory/goroutine investigation. Never registered on the 8382
+	// client listener. Off unless HARRBOR_DEBUG_PPROF=true.
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("HARRBOR_DEBUG_PPROF")), "true") {
+		mux.HandleFunc("/debug/pprof/", pprof.Index)
+		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	}
 
 	// OBS-02: ladder dry-run "explain this item" debug endpoint. Read-only;
 	// never moves media bytes or contacts a provider.
@@ -1871,7 +1991,7 @@ func (s *Server) handleSABHistory(w http.ResponseWriter, r *http.Request) {
 			failed++
 		}
 	}
-	s.log.Info("sab history: items exposed",
+	s.log.Debug("sab history: items exposed",
 		"event", "sab_failed_history_exposed",
 		"category", category,
 		"items", len(items),
@@ -2318,6 +2438,11 @@ func (s *Server) submitItemDirect(ctx context.Context, item *store.Item, gateRes
 		return
 	}
 
+	// lastReason is the last lane's rejection, surfaced on the item when every
+	// lane refuses -- previously the per-lane reason was DEBUG-only and the
+	// failed item said only that "all lanes rejected".
+	var lastReason string
+	var gateRetryable bool
 	for i, lane := range s.lanes {
 		var result *cachegate.Result
 
@@ -2329,6 +2454,10 @@ func (s *Server) submitItemDirect(ctx context.Context, item *store.Item, gateRes
 			result, gateErr = lane.Gate.Check(ctx, item)
 			if gateErr != nil {
 				log.Debug("submit: lane gate rejected", "provider", lane.Prov.Name(), "error", gateErr)
+				lastReason = lane.Prov.Name() + ": " + httpstream.Sanitize(gateErr)
+				if provider.IsRetryable(gateErr) {
+					gateRetryable = true
+				}
 				continue // try next lane
 			}
 		}
@@ -2348,6 +2477,7 @@ func (s *Server) submitItemDirect(ctx context.Context, item *store.Item, gateRes
 
 		if submitErr != nil {
 			log.Warn("submit: provider createtask failed", "provider", lane.Prov.Name(), "error", submitErr)
+			lastReason = lane.Prov.Name() + ": " + httpstream.Sanitize(submitErr)
 			if provider.IsRetryable(submitErr) {
 				// Retryable: back off and do not try other lanes.
 				next := time.Now().Add(30 * time.Second)
@@ -2372,6 +2502,7 @@ func (s *Server) submitItemDirect(ctx context.Context, item *store.Item, gateRes
 		// Bind the item to this provider and persist.
 		provName := lane.Prov.Name()
 		item.Provider = &provName
+		clearDeferralMessage(item)
 		if !s.persistSubmitResultOrFailLoudly(ctx, log, item, resp, result.Cached) {
 			return
 		}
@@ -2384,12 +2515,57 @@ func (s *Server) submitItemDirect(ctx context.Context, item *store.Item, gateRes
 		return
 	}
 
+	// A lane refused only for a transient reason (slots full, cooldown):
+	// wait and try again rather than failing a good release.
+	if gateRetryable && s.deferSubmit(ctx, log, item, lastReason) {
+		return
+	}
+
 	// All lanes failed non-retryably.
 	msg := "all debrid provider lanes rejected or failed non-retryably"
-	log.Warn("submit: "+msg, "item_id", item.ID)
+	if lastReason != "" {
+		msg += " (last: " + lastReason + ")"
+	}
+	log.Warn("submit: all debrid provider lanes rejected or failed non-retryably", "last_reason", lastReason)
 	item.ErrorMessage = &msg
 	if err := s.store.UpdateItemState(ctx, item, store.StateFailed, msg); err != nil {
 		log.Error("submit: persist all-lanes-failed state", "error", err)
+	}
+}
+
+// maxSubmitDeferrals bounds how often a submit waiting on a transient gate
+// refusal is rescheduled: 30 s doubling to a 10 min cap, 12 tries (~85 min).
+const maxSubmitDeferrals = 12
+
+// deferSubmit reschedules a submit refused for a transient reason (governor
+// slots full, provider cooldown). It returns false once the bound is spent,
+// and the caller then fails the item as before.
+func (s *Server) deferSubmit(ctx context.Context, log *slog.Logger, item *store.Item, reason string) bool {
+	if item.RetryCount >= maxSubmitDeferrals {
+		return false
+	}
+	delay := 30 * time.Second << item.RetryCount
+	if delay > 10*time.Minute || delay <= 0 {
+		delay = 10 * time.Minute
+	}
+	next := time.Now().Add(delay)
+	item.NextRunAt = &next
+	item.RetryCount++
+	msg := "waiting: " + reason
+	item.ErrorMessage = &msg
+	if err := s.store.UpdateItem(ctx, item); err != nil {
+		log.Error("submit: persist deferral failed", "error", err)
+		return false
+	}
+	log.Info("submit: deferred (transient refusal)", "reason", reason, "attempt", item.RetryCount, "next_in", delay)
+	return true
+}
+
+// clearDeferralMessage drops a "waiting: ..." note left by deferSubmit once
+// the submit goes through.
+func clearDeferralMessage(item *store.Item) {
+	if item.ErrorMessage != nil && strings.HasPrefix(*item.ErrorMessage, "waiting: ") {
+		item.ErrorMessage = nil
 	}
 }
 
@@ -2409,6 +2585,9 @@ func (s *Server) submitItemDirectSingle(ctx context.Context, log *slog.Logger, i
 		var err error
 		result, err = s.gate.Check(ctx, item)
 		if err != nil {
+			if provider.IsRetryable(err) && s.deferSubmit(ctx, log, item, httpstream.Sanitize(err)) {
+				return
+			}
 			log.Warn("submit: cachegate rejected", "error", err)
 			msg := err.Error()
 			item.ErrorMessage = &msg
@@ -2445,6 +2624,7 @@ func (s *Server) submitItemDirectSingle(ctx context.Context, log *slog.Logger, i
 			log.Warn("submit: governor record failed (non-fatal)", "error", recordErr)
 		}
 	}
+	clearDeferralMessage(item)
 	if !s.persistSubmitResultOrFailLoudly(ctx, log, item, resp, result.Cached) {
 		return
 	}
@@ -2469,7 +2649,12 @@ func (s *Server) resolveNZBAsync(ctx context.Context, item *store.Item) {
 	// (torbox_nzb enabled and ranked before nntp_nzb, or NNTP disabled). When NNTP
 	// outranks TorBox it is the always-succeeding floor, so the TorBox pass is skipped.
 	if s.cfg.TorBoxNZBPreferredOverNNTP() && providerCaps(s.prov).UsenetIngest {
-		result, err := s.prov.CheckCached(ctx, item)
+		// Bounded: after a TorBox 429 the client's policy holds queries for
+		// the Retry-After, and this check used to wait it out in full (102 s
+		// measured with a 120 s hold) before the NNTP floor could start.
+		ccCtx, ccCancel := context.WithTimeout(ctx, nzbCacheCheckTimeout)
+		result, err := s.prov.CheckCached(ccCtx, item)
+		ccCancel()
 		switch {
 		case err != nil:
 			log.Warn("nzb: torbox usenet checkcached failed", "error", err)
@@ -2501,6 +2686,10 @@ func (s *Server) resolveNZBAsync(ctx context.Context, item *store.Item) {
 		log.Error("nzb: persist failed state", "error", err)
 	}
 }
+
+// nzbCacheCheckTimeout bounds the optional TorBox usenet cache check before
+// the NNTP lane; on timeout the item goes to NNTP.
+const nzbCacheCheckTimeout = 15 * time.Second
 
 // submitNZBToTorBox submits a cache-confirmed NZB to TorBox and persists the
 // returned ids. Returns true when the item entered the TorBox lane (a remote or
@@ -3165,6 +3354,11 @@ func (s *Server) accountNZBStreamResult(ctx context.Context, r *http.Request, it
 
 func (s *Server) handleStreamProxy(w http.ResponseWriter, r *http.Request) {
 	playbackStarted := s.nowUTC()
+	if r.URL.Query().Get("probe") == "1" {
+		// ffprobe reads a few MB; don't let it open a full playback-sized
+		// readahead window (an arr season-pack import probes every episode).
+		r = r.WithContext(rangecache.WithProbe(r.Context()))
+	}
 	// Reject anything that is not GET or HEAD up front.
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
@@ -3708,21 +3902,43 @@ func (s *Server) handleStreamProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// chunked copy via 10MB buffer. For clients that cannot follow redirects.
+	// This fallback used to dial the CDN outside the account governor, with
+	// Go's default client and User-Agent, so every failing stream made a
+	// second ungoverned connection. It now honours the breaker and holds a
+	// TorrentCDNGovOp lease for the whole copy (it IS a live connection).
+	if s.cdnBreaker.Open() {
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if s.torrentGov != nil {
+		lease, lerr := s.torrentGov.Acquire(ctx, TorrentCDNGovOp, streamPriority(r), itemID)
+		if lerr != nil {
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		defer lease.Release()
+	}
 	proxyReq, err := http.NewRequestWithContext(ctx, http.MethodGet, cdnURL, nil)
 	if err != nil {
 		s.log.Warn("stream: proxy req build failed", "item_id", itemID, "error", httpstream.Sanitize(err))
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
+	proxyReq.Header.Set("User-Agent", httpstream.DefaultUserAgent)
 	if rangeHeader := r.Header.Get("Range"); rangeHeader != "" {
 		proxyReq.Header.Set("Range", rangeHeader)
 	}
 	proxyResp, err := http.DefaultClient.Do(proxyReq)
 	if err != nil {
+		if ctx.Err() == nil && httpstream.IsConnectLevel(err) && s.cdnBreaker.NoteConnectFailure(cdnURL) {
+			s.log.Warn("stream: torrent CDN unreachable across hosts; pausing CDN attempts",
+				"pause", cdnBreakerOpenFor.String())
+		}
 		s.log.Warn("stream: proxy upstream failed", "item_id", itemID, "error", httpstream.Sanitize(err))
 		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	s.cdnBreaker.NoteSuccess()
 	defer func() { _ = proxyResp.Body.Close() }()
 
 	for _, hdr := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
@@ -3746,7 +3962,11 @@ func (s *Server) handleStreamProxy(w http.ResponseWriter, r *http.Request) {
 	n, copyErr := s.copyPlaybackBody(copyCtx, w, proxyResp.Body, buf, offset, "cdn_passthrough", nil)
 	if copyErr != nil {
 		// Headers already sent — cannot change status code. Log and move on.
-		s.log.Warn("stream: proxy copy failed", "item_id", itemID, "error", httpstream.Sanitize(copyErr))
+		if clientGone(r.Context(), copyErr) {
+			s.log.Debug("stream: proxy copy ended by client", "item_id", itemID, "error", httpstream.Sanitize(copyErr))
+		} else {
+			s.log.Warn("stream: proxy copy failed", "item_id", itemID, "error", httpstream.Sanitize(copyErr))
+		}
 	}
 	// B-O4: meter egress bytes.
 	if n > 0 && s.egressMeter != nil {
@@ -3823,7 +4043,10 @@ func (s *Server) ResetJanitorTimer(itemID string, d time.Duration) {
 // window expires, then clears remote_id in the DB so the proxy re-materializes
 // on next play. Errors are logged and non-fatal — TorBox expires items itself
 // after 30 days if cleanup fails.
-func (s *Server) JanitorCleanup(itemID string) {
+// JanitorCleanup releases an item's provider transfer and clears its remote
+// id. It reports whether the provider delete succeeded (or there was nothing
+// to release), so a caller about to delete the row can keep it for a retry.
+func (s *Server) JanitorCleanup(itemID string) bool {
 	// Remove from timer map first so concurrent proxy hits can start a new timer.
 	s.janitorMu.Lock()
 	delete(s.janitorTimers, itemID)
@@ -3835,11 +4058,11 @@ func (s *Server) JanitorCleanup(itemID string) {
 	item, err := s.store.GetItemByID(ctx, itemID)
 	if err != nil {
 		s.log.Warn("janitor: get item failed", "item_id", itemID, "error", err)
-		return
+		return false
 	}
 	if item == nil || item.RemoteID == nil {
 		// Already cleaned up or never materialized.
-		return
+		return true
 	}
 
 	// BUGFIX 2026-07-01 (torbox API-hit audit / HANDOFF "what's next" #4,
@@ -3872,11 +4095,21 @@ func (s *Server) JanitorCleanup(itemID string) {
 		)
 		// Non-fatal: TorBox expires after 30 days. Clear remote_id anyway
 		// so Dark Harrbor re-materializes on next play (idempotent createtorrent).
+		// A failed item is never played again: keep its remote id so the
+		// failed-item pruner can retry the delete instead of orphaning it.
+		if item.State == store.StateFailed {
+			return false
+		}
 	}
 
 	item.RemoteID = nil
 	item.UpdatedAt = time.Now().UTC()
-	if uerr := s.store.UpdateItem(ctx, item); uerr != nil {
+	// Fresh context: the provider calls above may have used up ctx (a 429
+	// hold), and the remote id must still be cleared (measured: "clear
+	// remote_id: update item: context deadline exceeded").
+	uctx, ucancel := context.WithTimeout(s.shutdownCtx, 10*time.Second)
+	defer ucancel()
+	if uerr := s.store.UpdateItem(uctx, item); uerr != nil {
 		s.log.Warn("janitor: clear remote_id", "item_id", itemID, "error", uerr)
 	}
 	// Invalidate the resolve cache so the next /stream hit does a fresh resolve.
@@ -3889,7 +4122,9 @@ func (s *Server) JanitorCleanup(itemID string) {
 	s.log.Info("janitor: item cleaned up",
 		"item_id", itemID,
 		"display_name", item.DisplayName,
+		"provider_released", cleanErr == nil,
 	)
+	return cleanErr == nil
 }
 
 // ─── Magnet cache helpers ─────────────────────────────────────────────────────
@@ -4156,4 +4391,15 @@ func (s *Server) submitDedup(ctx context.Context, item *store.Item, opts provide
 	}
 	resp, _ := v.(*provider.CreateTaskResponse)
 	return resp, nil
+}
+
+// streamPriority is the account-governor priority for a /stream request:
+// ffprobe relay probes (probe=1; arr import validation and media-server
+// scans) rank below live playback so a probe burst can never take CDN
+// capacity a viewer is waiting on.
+func streamPriority(r *http.Request) accountgov.Priority {
+	if r != nil && r.URL.Query().Get("probe") == "1" {
+		return accountgov.PriorityGrab
+	}
+	return accountgov.PriorityPlayback
 }

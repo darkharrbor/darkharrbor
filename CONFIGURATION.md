@@ -733,6 +733,16 @@ be persisted when it is revealed, and it is not operator-supplied static config.
 Those live in the `provider_credentials` table rather than the sealed-secrets
 file.
 
+If no stored TorBox News Server credential exists (a fresh database, a second
+instance, a restore without this table) and TorBox returns the password
+masked, the only way to obtain a usable one is to reset it, which invalidates
+the current password everywhere else it is used. DarkHarrbor does not do this
+unless `HARRBOR_TORBOX_NEWS_ALLOW_PASSWORD_RESET=true` (environment, default
+`false`); otherwise the TorBox News provider is skipped with an error saying
+so. To run a second instance against the same account, copy the
+`torbox-nntp` row of `provider_credentials` instead (it is sealed with the
+secrets key, so both instances need the same key).
+
 They are nonetheless SEALED AT REST, using the same envelope as sealed secrets
 and the same key. A leaked database or backup is therefore not a credential
 leak. Notes:
@@ -1607,6 +1617,7 @@ complete `.strm` contents or proxy access logs in support bundles.
 |---|---|---|
 | `HARRBOR_TORBOX_API_TOKEN` | (sealed) | TorBox API token |
 | `HARRBOR_TORBOX_BASE_URL` | `https://api.torbox.app/v1` | API base URL |
+| `HARRBOR_TORBOX_SEARCH_BASE_URL` | `https://search-api.torbox.app` | TorBox search API base URL. Change only for a proxy or a test double |
 | `HARRBOR_TORBOX_USENET` | `auto` | Usenet capability: `auto`/`on`/`off` |
 
 ## NNTP Providers
@@ -1641,7 +1652,9 @@ Per-provider settings use the pattern `HARRBOR_PROVIDER_<NAME>_*`:
 | `HARRBOR_PROVIDER_<N>_MAX_CONNS_PER_FILE` | unset = uncapped | Per-file demand concurrency cap. Left unset, there is no per-file limit at all -- `16` is only the value `darkharrbor configure` suggests interactively if you touch this setting (capped at the provider's own demand-connection count), not a silent runtime default |
 
 `HARRBOR_READAHEAD_MAX_SEGMENTS` is the runtime readahead-window control for all
-providers. The legacy Newshosting-specific
+providers. It counts chunks, whose size depends on the source (an NNTP article is
+under 1 MB, a CDN stream window is `HARRBOR_STREAM_CHUNK_SIZE_MB`), so
+`HARRBOR_READAHEAD_MAX_MB` additionally caps each stream's window in bytes. The legacy Newshosting-specific
 `HARRBOR_PROVIDER_NEWSHOSTING_READAHEAD_MAX_SEGMENTS` is read only as a seed when
 `darkharrbor configure` imports old configuration; it is not a runtime
 per-provider setting. Configure auto-calculates the 60/40 demand/readahead split
@@ -1675,6 +1688,7 @@ mode; both continue to use the segment-based window.
 | `HARRBOR_STREAM_MIN_BUFFER_SEGMENTS` | `2` | Segments buffered before first byte emitted |
 | `HARRBOR_STREAM_READAHEAD_WORKERS` | `1` | CDN readahead parallelism (keep at 1 to avoid 429s) |
 | `HARRBOR_READAHEAD_MAX_SEGMENTS` | `16` | Global readahead window |
+| `HARRBOR_READAHEAD_MAX_MB` | `256` | Per-stream RAM bound on the readahead window. Prefetched chunks are held in memory until played, so the window is narrowed to this many MB for large-chunk sources (16 MB CDN windows: 16 chunks). Peak readahead RAM is roughly this value times concurrent streams. `0` disables the cap |
 | `HARRBOR_NNTP_CROSSLANE_SPLICE` | `false` | Proof-gated cross-lane recovery and durable owned-route admission across NNTP, torrent, and HTTP; not required for ordinary playback capture/commit |
 
 ### Performance profiles, exact values
@@ -1710,6 +1724,7 @@ separate, less-checked path.
 | `HARRBOR_PROWLARR_INDEXER_IDS` | (all) | Optional indexer ID filter |
 | `HARRBOR_PROWLARR_MEDIA_TAG` | (none) | Prowlarr tag whose indexers serve music, audiobook and e-book searches |
 | `HARRBOR_PROWLARR_MEDIA_INDEXER_IDS` | (none) | Optional music/book indexer ID list; wins over the tag |
+| `HARRBOR_PROWLARR_SOURCE_DAILY_LIMITS` | (none) | Comma-separated indexer ID:daily search count pairs, e.g. `25:5000,26:1000` |
 
 When both are set, DarkHarrbor fans searches to Prowlarr, prefilters by cache
 status, and returns only releases that an enabled lane can fulfill. The arr
@@ -1729,13 +1744,50 @@ searches go only to the music/book indexers: `HARRBOR_PROWLARR_MEDIA_INDEXER_IDS
 when set, else the indexers carrying `HARRBOR_PROWLARR_MEDIA_TAG` (no
 indexers if that tag does not exist), else every enabled indexer whose
 Prowlarr capabilities list an audio or book category. TV and movie searches
-keep using `HARRBOR_PROWLARR_INDEXER_IDS` and are unchanged. The fields are
+keep using `HARRBOR_PROWLARR_INDEXER_IDS`. The fields are
 joined into one text query, because some indexers (DrunkenSlug) have no
 structured audio search. `darkharrbor prowlarr-media-tag [--label NAME]`
 creates the tag (default `darkharrbor-media`) and seeds it with the enabled
-indexers that carry those categories; an existing tag is never changed, so
-indexers you remove from it stay removed. Set `HARRBOR_PROWLARR_MEDIA_TAG` to
-the same label afterwards.
+indexers that carry those categories. An existing tag that is already on at
+least one indexer is never changed, so indexers you remove from it stay
+removed; an existing tag on no indexer is seeded like a new one. If a run fails
+after tagging some indexers, a re-run leaves the tag as it is: add the
+remaining indexers it names to the tag in Prowlarr. Unless DarkHarrbor already
+uses that label, the command then saves it as `HARRBOR_PROWLARR_MEDIA_TAG` in the
+managed settings file (`/config/darkharrbor.conf`, which wins over the
+environment); restart DarkHarrbor to use it.
+
+Each Prowlarr indexer has one durable search counter shared by movie, TV,
+music and book searches. Counts reset at UTC midnight. Unconfigured indexers
+and DrunkenSlug have no daily cap. Searches are spaced by at least two seconds
+per indexer, and successive failures back off exponentially. Three failures
+open the circuit for one hour; an HTTP 429 starts with a one-minute cooldown.
+Only requests sent by DarkHarrbor are counted, including failed searches.
+Prowlarr polls and other applications' requests are outside this counter.
+Use the indexer IDs and confirmed subscription limits in
+`HARRBOR_PROWLARR_SOURCE_DAILY_LIMITS`. The SQLite
+`source_search_budgets` table exposes `source_id`, UTC `day`, `searches`,
+`failures`, and `next_allowed` (Unix milliseconds).
+
+Music and book acquisition uses `POST /api/v1/music/materialize`, with the
+same authentication as the qBittorrent API. Supply an application release ID
+(`id`), `kind` (`album`, `audiobook`, or `ebook`), and exactly one source:
+`nzb_token` from the Torznab enclosure, `info_hash` from a cached torrent
+result, or `youtube_url` (a video ID or HTTPS YouTube video URL).
+For audio, `tracks` must contain every expected track with `artist`, `title`,
+`duration_seconds`, optional `album`, optional relative `name`, and optional
+`acoustid_fingerprint` (the expected Chromaprint fingerprint). The endpoint
+returns HTTP 201 and a JSON `path` under the data root's `music/<id>` directory
+only after verification. Existing release IDs are rejected. Files are staged
+privately, archive audio/book contents are extracted, and only verified media
+and cover images are published. Allow up to 30 minutes for acquisition.
+
+`GET /api/v1/music/youtube/search?q=...` returns up to three candidate videos
+with `id`, `title`, `channel`, and `duration`. Search and download share the
+unsigned yt-dlp pacing gate. A 429 pauses the source for an hour. The catalog
+app should choose a matching candidate before requesting materialization.
+The container includes yt-dlp, its local EJS solver, Node, ffmpeg, Chromaprint
+and 7zip. The music library is real files under the existing data mount.
 
 **Topology:** register DarkHarrbor as `Torznab` at `/torznab/torrent-only` and
 `Newznab` at `/torznab/usenet-only` in each arr (not a single combined feed —
@@ -2073,7 +2125,7 @@ provided every key is on the allowlist. Source of truth: `tuningKeys`,
 
 **Acquisition** -- `HARRBOR_PREFERENCE`, `HARRBOR_GOVERNOR_UNCACHED_BUDGET`,
 `HARRBOR_GOVERNOR_STALL_TIMEOUT_MIN`,
-`HARRBOR_GOVERNOR_DEAD_SENTINEL_GRACE_MIN`,
+`HARRBOR_GOVERNOR_DEAD_SENTINEL_GRACE_MIN`, `HARRBOR_GOVERNOR_UNCACHED_MIN_SEEDERS`,
 `HARRBOR_TORRENT_SUBMIT_BUDGET_MIN`, `HARRBOR_TORRENT_KEEPWARM_DAYS`,
 `HARRBOR_SUPPRESSION_TTL_HOURS`, `HARRBOR_SEARCH_BUDGET_CAP`,
 `HARRBOR_SEARCH_BUDGET_SUPPRESS_DAYS`
@@ -2118,6 +2170,7 @@ so a value set in Compose is overridden by the same key here.
 | `HARRBOR_MEDIAFLOW_PUBLIC_IP` | *(empty)* | Optional literal public egress IP for `/proxy/ip`; omit it to use bounded runtime discovery |
 | `HARRBOR_GOVERNOR_STALL_TIMEOUT_MIN` | `30` | Minutes an uncached torrent may sit in a provider-reported stalled/no-swarm state. Never blacklists -- later swarm recovery stays possible |
 | `HARRBOR_GOVERNOR_DEAD_SENTINEL_GRACE_MIN` | `5` | Minutes TorBox's own dead-sentinel state is tolerated before it is treated as terminal. Deliberately shorter than the stall timeout |
+| `HARRBOR_GOVERNOR_UNCACHED_MIN_SEEDERS` | `1` | Fewest seeders an indexer must report for an **uncached** torrent to appear in search results. A release reporting fewer is dropped (it would sit in TorBox `checking` holding an Active Slot); a release with no seeder count is kept; cached releases are never filtered. Applies when the cache state was checked (uncached lane in derank mode). `0` disables |
 | `HARRBOR_TORRENT_SUBMIT_BUDGET_MIN` | `15` | Minutes a submitted source may go without transferring ANY bytes before it is treated as blacklist-worthy. Stronger signal than a stall, so it is a separate budget |
 | `HARRBOR_TORRENT_KEEPWARM_DAYS` | `20` | Recent-play window making a Ready torrent a keep-warm candidate. `0` disables the keep-warm janitor entirely |
 | `HARRBOR_SUPPRESSION_TTL_HOURS` | `72` | How long a suppressed release stays suppressed |
@@ -2198,8 +2251,11 @@ not queued.
   failure. In-memory and per-process: a restart forgets, costing one re-fetch
   per segment. Lower it only if you expect a provider to backfill articles it
   previously reported missing.
-- **`HARRBOR_NNTP_HOST`**, **`HARRBOR_NNTP_PORT`**, **`HARRBOR_NNTP_TLS`**
-  Connection settings for the primary direct-NNTP provider. The wizard collects
+- **`HARRBOR_NNTP_HOST`**, **`HARRBOR_NNTP_PORT`**, **`HARRBOR_NNTP_TLS`**,
+  **`HARRBOR_NNTP_USERNAME`**, **`HARRBOR_NNTP_PASSWORD`**
+  Connection settings and credentials for the primary direct-NNTP provider.
+  The username and password are secrets: keep them in `secrets.sealed`, not in
+  compose or `.env`. The wizard collects
   these and seals them, so setting them by hand is a deliberate override; see
   [Configuration Sources](#configuration-sources-precedence-highest-first) for
   which source wins.
@@ -2315,10 +2371,40 @@ titles nobody watches.
   capacity default below; raising the maximum without raising that capacity
   just produces workers that queue.
 - **`HARRBOR_PREWARM_NEXTEP_THRESHOLD`** — default `0.85`
-  Playback fraction past which next-episode prewarm would fire. **Currently
-  inert**: no lane yet reaches an end-of-playback position signal into this
-  code path, so the value is exercised only by tests. Documented because it is
-  settable and reads as if it works; changing it has no effect today.
+  Playback fraction past which next-episode prewarm fires. Both lanes derive
+  the fraction from the served byte range — `(range end + 1) / file size` —
+  and only after a clean, non-aborted stream, so the look-ahead stays off the
+  current playback's critical path. Lowering it starts the next episode
+  earlier at the cost of competing with the stream still in progress; raising
+  it toward `1.0` restricts prewarm to viewers who finish an episode.
+  Coverage differs by lane. The HTTP lane prewarms any episode whose resolve
+  key carries exact season/episode identity and whose successor is a single
+  range-verified file. The NNTP lane covers **RAR-split NZB items only**: a
+  direct-mkv or ZIP NZB item persists no per-file size, so no playback
+  fraction can be derived for it and next-episode prewarm never fires there
+  regardless of this setting.
+
+### Unreachable stream origins
+
+- **`HARRBOR_STREAM_UNREACHABLE_TTL_SEC`** — default `300` (5 minutes), `0`
+  disables
+  How long a stream origin that could not be reached **at all** is replayed as
+  an immediate `503` instead of paying its connect timeout again. "Could not
+  be reached" means no HTTP response happened: DNS failure, connection
+  refused, unreachable host, or a dial/TLS-handshake timeout. An origin that
+  answered — even with an error status — is never cached here, because a
+  different request shape or a re-resolve may still succeed.
+
+  Without this, a dead provider link costs a full connect timeout on *every*
+  range request, and a media player issues several per play. The entry is
+  keyed on the failed URL, not the item, so a repair or re-resolve produces a
+  different URL and is never suppressed by it.
+
+  Raise it if your library holds many dead links and you want the failure to
+  be instant for longer. Lower it (or set `0`) if your upstream is prone to
+  brief network faults and you would rather re-try promptly than fail fast —
+  the TTL is the only thing bounding how long a recovered origin stays
+  wrongly suppressed.
 
 ### Readahead
 
@@ -2479,6 +2565,9 @@ import can hammer it — so every bound here exists to contain that.
 
 - **`HARRBOR_METRICS_ENABLED`** — default `true`
   Serves the Prometheus `/metrics` endpoint.
+- **`HARRBOR_DEBUG_PPROF`** — default `false` (environment only)
+  Serves Go's `/debug/pprof/` profiles on the primary listener (never on the
+  client listener). For memory/goroutine investigation; leave off otherwise.
 - **`HARRBOR_ERRORJOURNAL_MAX_ENTRIES`** — default `20`
   Entries kept in the error journal surfaced by `/healthz`.
 - **`HARRBOR_IDENTITY_STRICTNESS`** — default `warn`

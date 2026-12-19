@@ -26,7 +26,12 @@ FROM alpine:3.21 AS darkharrbor
 LABEL org.darkharrbor.install-schema="v1"
 
 # ffprobe for one-shot probe at import
-RUN apk add --no-cache ffmpeg ca-certificates tzdata
+RUN apk add --no-cache ffmpeg ca-certificates tzdata nodejs python3 py3-pip chromaprint 7zip
+# Unsigned YouTube music fallback with the matching local EJS solver.
+RUN python3 -m venv /opt/yt-dlp && \
+    /opt/yt-dlp/bin/pip install --no-cache-dir --only-binary=:all: \
+        yt-dlp==2026.11.23 yt-dlp-ejs==0.8.0 && \
+    ln -s /opt/yt-dlp/bin/yt-dlp /usr/local/bin/yt-dlp
 
 # Non-root user matching host PUID/PGID 1000:1000
 RUN addgroup -g 1000 darkharrbor && adduser -D -u 1000 -G darkharrbor darkharrbor

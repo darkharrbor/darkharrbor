@@ -112,3 +112,20 @@ func TestTorznabCacheKeyStable(t *testing.T) {
 		t.Errorf("cache key not stable: %q vs %q", k1, k2)
 	}
 }
+
+func TestTorznabCacheKeyDelimitersInValues(t *testing.T) {
+	// NEXT #9045: a delimiter inside one field must not make two different
+	// queries share a key.
+	pairs := [][2]string{
+		{"artist=A%7CB&album=C", "artist=A&album=B%7CC"},
+		{"author=X%26title%3DY", "author=X&title=Y"},
+		{"q=a%7C%7Cb", "q=a&cat=%7Cb"},
+	}
+	for _, p := range pairs {
+		ka := torznabCacheKey("music", mustParseQuery(p[0]))
+		kb := torznabCacheKey("music", mustParseQuery(p[1]))
+		if ka == kb {
+			t.Errorf("%q and %q share cache key %q", p[0], p[1], ka)
+		}
+	}
+}

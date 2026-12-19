@@ -263,6 +263,11 @@ func (s *Server) torznabSearch(w http.ResponseWriter, r *http.Request, searchTyp
 
 	items = filterByProtocol(items, protoOnly)
 	sortItemsByPubDate(items)
+	if isMediaSearchType(searchType) {
+		sort.SliceStable(items, func(i, j int) bool {
+			return mediaSourcePriority(items[i]) < mediaSourcePriority(items[j])
+		})
+	}
 
 	s.torznabCacheSet(cacheKey, items)
 	page, total := pageItems(items, offset, limit)
@@ -426,6 +431,7 @@ type torznabItem struct {
 	// Protocol is "torrent" (default) or "usenet". Usenet items render an
 	// application/x-nzb enclosure pointing at DH's /getnzb proxy.
 	Protocol string
+	Indexer  string // source name for music/book selection priority
 	// NZBToken is the /getnzb proxy token for usenet items.
 	NZBToken string
 	// TVDBID/IMDBID/TMDBID are echoed back exactly as the arr supplied them
@@ -449,14 +455,20 @@ type torznabItem struct {
 // sets differ (different category filtering, season/ep vs no-ep). cat= is
 // included for the same reason: a generic t=search with cat=5000 vs cat=2000
 // produces different results via Prowlarr.
+//
+// The fields are encoded as a query string (url.Values.Encode escapes every
+// value), so no value can spill into the next field: artist=A|B&album=C and
+// artist=A&album=B|C get different keys.
 func torznabCacheKey(searchType string, q url.Values) string {
-	return strings.Join([]string{
-		searchType,
-		q.Get("imdbid"), q.Get("tvdbid"), q.Get("tmdbid"),
-		q.Get("season"), q.Get("ep"), q.Get("q"),
-		q.Get("cat"),
-		q.Get("artist"), q.Get("album"), q.Get("author"), q.Get("title"),
-	}, "|")
+	k := url.Values{}
+	k.Set("type", searchType)
+	for _, name := range []string{
+		"imdbid", "tvdbid", "tmdbid", "season", "ep", "q", "cat",
+		"artist", "album", "author", "title",
+	} {
+		k.Set(name, q.Get(name))
+	}
+	return k.Encode()
 }
 
 // torznabCacheGet returns cached items if the entry exists and has not expired.
