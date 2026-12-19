@@ -1,10 +1,14 @@
 package nntp
 
 import (
+	"crypto/sha256"
 	"encoding/xml"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/darkharrbor/darkharrbor/internal/util"
 )
@@ -38,10 +42,15 @@ type NZBSegment struct {
 // ContentKey returns a URL-free canonical identity for NZB article content.
 // Equivalent XML wrappers and file orderings produce the same key.
 func ContentKey(raw []byte) string {
-	nzb, err := ParseNZB(raw)
+	entry, err := loadNZB(raw)
 	if err != nil {
 		return "nzb:" + util.SHA1Hex(string(raw))
 	}
+	entry.once.Do(func() { entry.contentKey = canonicalKey(raw, entry.doc) })
+	return entry.contentKey
+}
+
+func canonicalKey(raw []byte, nzb NZB) string {
 	segments := make([]string, 0)
 	for _, file := range nzb.Files {
 		for _, segment := range file.Segments {
@@ -98,9 +107,62 @@ type xmlSeg struct {
 	MessageID string `xml:",chardata"`
 }
 
+// A WebDAV seek needs the same XML for file validation, size, identity
+// and streaming. Keep only the last large document. Hash the exact input,
+// since equivalent article sets can have different file order or metadata.
+type parsedNZB struct {
+	digest     [sha256.Size]byte
+	doc        NZB
+	once       sync.Once
+	contentKey string
+}
+
+var lastNZB atomic.Pointer[parsedNZB]
+
+func cacheableNZB(data []byte) bool { return len(data) >= 256<<10 && len(data) <= 32<<20 }
+
+func loadNZB(data []byte) (*parsedNZB, error) {
+	cacheable := cacheableNZB(data)
+	var digest [sha256.Size]byte
+	if cacheable {
+		digest = sha256.Sum256(data)
+		if prev := lastNZB.Load(); prev != nil && prev.digest == digest {
+			return prev, nil
+		}
+	}
+	doc, err := decodeNZB(data)
+	if err != nil {
+		return nil, err
+	}
+	entry := &parsedNZB{digest: digest, doc: doc}
+	if cacheable {
+		lastNZB.Store(entry)
+	}
+	return entry, nil
+}
+
 // ParseNZB parses an NZB XML byte slice. Files are sorted by TotalBytes
 // descending; callers pick nzb.Files[0] as the main media file.
 func ParseNZB(data []byte) (NZB, error) {
+	if !cacheableNZB(data) {
+		return decodeNZB(data)
+	}
+	entry, err := loadNZB(data)
+	if err != nil {
+		return NZB{}, err
+	}
+	// Callers own the returned slices, even on the first cache fill.
+	doc := entry.doc
+	doc.Files = slices.Clone(doc.Files)
+	for i := range doc.Files {
+		f := &doc.Files[i]
+		f.Groups = slices.Clone(f.Groups)
+		f.Segments = slices.Clone(f.Segments)
+	}
+	return doc, nil
+}
+
+func decodeNZB(data []byte) (NZB, error) {
 	// Strip the DOCTYPE and namespace that breaks stdlib xml.
 	// Replace the namespace-qualified root with a plain <nzb> tag.
 	s := string(data)
