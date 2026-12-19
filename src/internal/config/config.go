@@ -665,6 +665,11 @@ type Config struct {
 		// 0 (default) disables widening entirely: readahead width stays
 		// pinned at the ceiling always, identical to pre-NS-5.5 behavior.
 		ReadaheadSeekWidenMS int
+		// StallWindowSec bounds how many seconds delivered throughput may stay
+		// below a stream's bitrate, or read-ahead may stay dry, before stall
+		// failover engages (parallel secondary NNTP provider fetch and/or
+		// hash-proven cross-lane copy). 0 disables stall detection. Default 3.
+		StallWindowSec int
 	}
 
 	// Stub controls authoritative-stub behavior (F-E, plan §4.2).
@@ -940,6 +945,7 @@ func defaultConfig() Config {
 	cfg.Cache.StreamMinBufferSegments = 2
 	cfg.Cache.StreamReadaheadWorkers = 1
 	cfg.Cache.PinnedBudgetMB = 1024
+	cfg.Cache.StallWindowSec = 3
 	cfg.Stub.Authority = "db"
 	cfg.Lifecycle.ResolveInterval = 3 * time.Second
 	cfg.Lifecycle.CleanupHours = 8
@@ -1111,6 +1117,7 @@ func applyEnv(cfg *Config) {
 		{"HARRBOR_PREWARM_MIN_READAHEAD_WORKERS", &cfg.Prewarm.MinReadaheadWorkers},
 		{"HARRBOR_PREWARM_MAX_READAHEAD_WORKERS", &cfg.Prewarm.MaxReadaheadWorkers},
 		{"HARRBOR_READAHEAD_SEEK_WIDEN_MS", &cfg.Cache.ReadaheadSeekWidenMS},
+		{"HARRBOR_STREAM_STALL_WINDOW_SEC", &cfg.Cache.StallWindowSec},
 		{"HARRBOR_HEALTHAUDIT_INTERVAL_SEC", &cfg.HealthAudit.IntervalSec},
 		{"HARRBOR_HEALTHAUDIT_SAMPLE_SIZE", &cfg.HealthAudit.SampleSize},
 		{"HARRBOR_HEALTHAUDIT_MAX_DEAD_REGIONS", &cfg.HealthAudit.MaxDeadRegions},
@@ -1520,6 +1527,8 @@ func (c *Config) Validate() error {
 		return errors.New("cache.pinned_budget_mb must be >= 0")
 	case c.Cache.ReadaheadSeekWidenMS < 0:
 		return errors.New("cache.readahead_seek_widen_ms must be >= 0")
+	case c.Cache.StallWindowSec < 0:
+		return errors.New("cache.stall_window_sec must be >= 0")
 	case c.Prewarm.NNTPBytes < 0:
 		return errors.New("prewarm.nntp_bytes must be >= 0")
 	case c.Prewarm.TimeoutSec < 1:

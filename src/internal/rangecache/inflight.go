@@ -83,6 +83,9 @@ func (c *Cache) fetchCoalesced(ctx context.Context, src ChunkSource, ref ChunkRe
 	}
 
 	fetchCtx, cancel := context.WithCancel(c.fetchCtx)
+	if sig := StallSignalFromContext(ctx); sig != nil {
+		fetchCtx = WithStallSignal(fetchCtx, sig)
+	}
 	e := &inflightFetch{
 		done:         make(chan struct{}),
 		cancel:       cancel,

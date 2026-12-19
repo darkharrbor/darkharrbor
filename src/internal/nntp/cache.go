@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/darkharrbor/darkharrbor/internal/accountgov"
@@ -158,6 +159,13 @@ func (sc *SegmentCache) steadyWorkers(src rangecache.ChunkSource, fallback int) 
 		return 0
 	}
 	return want
+}
+
+func (sc *SegmentCache) bitrateBps(src rangecache.ChunkSource) int64 {
+	if sc == nil || sc.expSvc == nil {
+		return 0
+	}
+	return sc.expSvc.BitrateBps(src)
 }
 
 func (sc *SegmentCache) seedRecorded(itemID string, fileIndex int, indexes map[int]struct{}) {
@@ -532,6 +540,13 @@ type nntpChunkSource struct {
 	// prewarm, archive, and probe sources deliberately leave it nil, which
 	// makes rung 4 a structural no-op on those paths.
 	repair func(context.Context, int) ([]byte, error)
+	// repairSession enables zero-NNTP-read cross-lane hash-proven fallback on
+	// stream stall when a matching verified copy exists.
+	repairSession      *par2RepairSession
+	crossLaneAbstained atomic.Bool
+	// exactPrefixChunks is the number of leading segments (0..n-1) with exact
+	// recorded decoded offsets, used to prove exact mid-file Range alignment.
+	exactPrefixChunks int
 	// steadyWorkers (NS-5.5) is this source's adaptive-readahead resting
 	// width, computed once by the caller (StreamWithCache et al.) via the
 	// shared experience.Service.Workers recommendation. 0 means "no
@@ -549,6 +564,25 @@ func (s *nntpChunkSource) PayloadKey(ref rangecache.ChunkRef) string {
 
 // SteadyWorkers implements rangecache.SteadyWorkerRecommender (NS-5.5).
 func (s *nntpChunkSource) SteadyWorkers() int { return s.steadyWorkers }
+
+// BitrateBps implements rangecache.BitrateProvider for stall detection.
+func (s *nntpChunkSource) BitrateBps() int64 { return s.sc.bitrateBps(s) }
+
+// ExactPrefixChunks implements rangecache.ExactPrefixProvider.
+func (s *nntpChunkSource) ExactPrefixChunks() int { return s.exactPrefixChunks }
+
+// OpenVerifiedFallback implements rangecache.StallFallbackOpener, delegating
+// to the session's persisted PAR2 IFSC proof domain and XR cross-lane recovery.
+func (s *nntpChunkSource) OpenVerifiedFallback(ctx context.Context, start, end int64) (rangecache.VerifiedRangeStream, error) {
+	if s.repairSession == nil || s.crossLaneAbstained.Load() {
+		return nil, rangecache.ErrStallFallbackUnavailable
+	}
+	vs, err := s.repairSession.OpenCrossLaneStream(ctx, start, end)
+	if err == rangecache.ErrStallFallbackUnavailable {
+		s.crossLaneAbstained.Store(true)
+	}
+	return vs, err
+}
 func (s *nntpChunkSource) ObserveChunk(ref rangecache.ChunkRef, data []byte) {
 	if data != nil {
 		s.sc.recordSegmentSize(s.itemID, s.contentKey, s.fileIndex, ref.Index, len(data))
@@ -705,7 +739,7 @@ func (sc *SegmentCache) StreamWithCache(
 	if repair != nil {
 		repairFn = repair.RecoverSegment
 	}
-	src := &nntpChunkSource{sc: sc, segments: segments, fileKey: fileKey, sem: sem, itemID: itemID, contentKey: contentKey, fileIndex: fileIndex, captureFileTotal: true, repair: repairFn}
+	src := &nntpChunkSource{sc: sc, segments: segments, fileKey: fileKey, sem: sem, itemID: itemID, contentKey: contentKey, fileIndex: fileIndex, captureFileTotal: true, repair: repairFn, repairSession: repair}
 	// NS-5.5: adaptive steady readahead width. fallback is the existing
 	// static ceiling (unchanged pre-NS-5.5 default); steadyWorkers returns 0
 	// (no recommendation, ceiling stays the resting width) when expSvc is
@@ -729,6 +763,14 @@ func (sc *SegmentCache) StreamWithCache(
 		} else if len(off) > 0 {
 			sc.seedRecorded(itemID, fileIndex, recorded)
 			correctedOffsets = off
+			prefix := 0
+			for prefix < len(segments) {
+				if _, ok := recorded[prefix]; !ok {
+					break
+				}
+				prefix++
+			}
+			src.exactPrefixChunks = prefix
 			sc.log.Debug("nntp: corrected offsets loaded", "item", itemID, "segments_recorded", len(recorded), "total_decoded", off[len(off)-1])
 		}
 	}
@@ -988,6 +1030,9 @@ type rarSegMeta struct {
 
 func (s *rarSegSource) Key() string      { return s.fileKey }
 func (s *rarSegSource) ExactSizes() bool { return false }
+func (s *rarSegSource) BitrateBps() int64 {
+	return s.sc.bitrateBps(s)
+}
 func (s *rarSegSource) PayloadKey(ref rangecache.ChunkRef) string {
 	return "nntp|" + ref.Key
 }

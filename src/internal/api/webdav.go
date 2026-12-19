@@ -33,6 +33,7 @@ import (
 	"github.com/darkharrbor/darkharrbor/internal/output"
 	"github.com/darkharrbor/darkharrbor/internal/playbackcoverage"
 	"github.com/darkharrbor/darkharrbor/internal/provider"
+	"github.com/darkharrbor/darkharrbor/internal/rangecache"
 	"github.com/darkharrbor/darkharrbor/internal/store"
 )
 
@@ -411,8 +412,12 @@ func (s *Server) webdavGet(w http.ResponseWriter, r *http.Request) {
 		"usenet_provider", usenetName,
 	)
 
-	contentKey := s.nntpContentKey(r.Context(), item)
-	s.prefetchNNTPSeek(r.Context(), item, usenetProv, fileIndex, contentKey, r.Header.Get("Range"))
+	streamCtx := r.Context()
+	if bps := streamBitrateForItem(item, strconv.Itoa(fileIndex)); bps > 0 {
+		streamCtx = rangecache.WithStreamBitrate(streamCtx, bps)
+	}
+	contentKey := s.nntpContentKey(streamCtx, item)
+	s.prefetchNNTPSeek(streamCtx, item, usenetProv, fileIndex, contentKey, r.Header.Get("Range"))
 	streamWriter := http.ResponseWriter(w)
 	if effSize > 0 {
 		streamWriter = &webdavEffectiveSizeWriter{ResponseWriter: w, total: effSize}
@@ -421,9 +426,9 @@ func (s *Server) webdavGet(w http.ResponseWriter, r *http.Request) {
 		rangeHeader := r.Header.Get("Range")
 		var streamErr error
 		if encryptedProv, ok := usenetProv.(encryptedRARStreamProvider); ok {
-			streamErr = encryptedProv.StreamEncryptedRARManifest(r.Context(), *item.RarManifest, item.TotalSize, streamWriter, rangeHeader, item.ID, contentKey, nntpRARPassword(item))
+			streamErr = encryptedProv.StreamEncryptedRARManifest(streamCtx, *item.RarManifest, item.TotalSize, streamWriter, rangeHeader, item.ID, contentKey, nntpRARPassword(item))
 		} else {
-			streamErr = usenetProv.StreamRARManifest(r.Context(), *item.RarManifest, item.TotalSize, streamWriter, rangeHeader, item.ID, contentKey)
+			streamErr = usenetProv.StreamRARManifest(streamCtx, *item.RarManifest, item.TotalSize, streamWriter, rangeHeader, item.ID, contentKey)
 		}
 		if streamErr != nil {
 			s.log.Warn("webdav: rar stream error", "item_id", item.ID, "error", streamErr)
@@ -443,13 +448,13 @@ func (s *Server) webdavGet(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "7z streaming unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		if err := sevenZipProv.StreamSevenZipEntry(r.Context(), *item.Metadata.SevenZipManifest, fileIndex, streamWriter, r.Header.Get("Range"), item.ID, contentKey); err != nil {
+		if err := sevenZipProv.StreamSevenZipEntry(streamCtx, *item.Metadata.SevenZipManifest, fileIndex, streamWriter, r.Header.Get("Range"), item.ID, contentKey); err != nil {
 			s.log.Warn("webdav: 7z stream error", "item_id", item.ID, "error", err)
 		}
 		return
 	}
 
-	if err := usenetProv.Stream(r.Context(), item.ID, []byte(*item.SourceURI), fileIndex, streamWriter, r.Header.Get("Range")); err != nil {
+	if err := usenetProv.Stream(streamCtx, item.ID, []byte(*item.SourceURI), fileIndex, streamWriter, r.Header.Get("Range")); err != nil {
 		s.log.Warn("webdav: stream error", "item_id", item.ID, "error", err)
 	}
 }

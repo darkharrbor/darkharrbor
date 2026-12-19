@@ -1,0 +1,339 @@
+package rangecache
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestStallDetector_LowThroughputTriggersAfterWindow(t *testing.T) {
+	sig := NewStallSignal()
+	// 80 Mbit/s file bitrate, 3s stall window.
+	d := newStreamStallDetector(3*time.Second, 80_000_000, false, sig)
+	t0 := time.Date(2026, 12, 18, 20, 0, 0, 0, time.UTC)
+
+	// 1 MB in 1s = 8 Mbit/s (< 80 Mbit/s), but only 1s elapsed -> not stalled yet.
+	if triggered, _ := d.RecordChunk(t0.Add(1*time.Second), 1_000_000, 1*time.Second, false, false, 0, true); triggered {
+		t.Fatal("should not trigger before StallWindow elapses")
+	}
+	if sig.Stalled() {
+		t.Fatal("signal should not be stalled at 1s")
+	}
+
+	// Second 1 MB in 1s -> 2s elapsed, still < 3s.
+	if triggered, _ := d.RecordChunk(t0.Add(2*time.Second), 1_000_000, 1*time.Second, false, false, 0, true); triggered {
+		t.Fatal("should not trigger at 2s")
+	}
+
+	// Third 1 MB in 1s -> 3s elapsed below bitrate -> triggers low_throughput.
+	triggered, reason := d.RecordChunk(t0.Add(3*time.Second), 1_000_000, 1*time.Second, false, false, 0, true)
+	if !triggered || reason != StallReasonLowThroughput {
+		t.Fatalf("triggered=%v reason=%q, want true/%q", triggered, reason, StallReasonLowThroughput)
+	}
+	if !sig.Stalled() || sig.Reason() != StallReasonLowThroughput {
+		t.Fatalf("signal stalled=%v reason=%q", sig.Stalled(), sig.Reason())
+	}
+	select {
+	case <-sig.Done():
+	default:
+		t.Fatal("signal Done() channel was not closed on trigger")
+	}
+}
+
+func TestStallDetector_PausedClientWriteDoesNotFalseTrigger(t *testing.T) {
+	sig := NewStallSignal()
+	d := newStreamStallDetector(3*time.Second, 80_000_000, true, sig)
+	t0 := time.Date(2026, 12, 18, 20, 0, 0, 0, time.UTC)
+
+	// Player pauses 1s per chunk inside w.Write, but active fetch time is only 10ms
+	// for 1 MB (800 Mbit/s >> 80 Mbit/s), and readahead buffer has chunks ahead.
+	for i := 1; i <= 6; i++ {
+		if triggered, reason := d.RecordChunk(t0.Add(time.Duration(i)*time.Second), 1_000_000, 10*time.Millisecond, true, false, 4, true); triggered {
+			t.Fatalf("unexpected false stall at step %d: %s", i, reason)
+		}
+	}
+	if sig.Stalled() {
+		t.Fatal("paused player with fast source must not trigger stall")
+	}
+}
+
+func TestStallDetector_DiskHitResetsDryAndThroughputState(t *testing.T) {
+	sig := NewStallSignal()
+	d := newStreamStallDetector(3*time.Second, 80_000_000, true, sig)
+	t0 := time.Date(2026, 12, 18, 20, 0, 0, 0, time.UTC)
+
+	// Two seconds of dry misses, then a fast local disk hit resets the window.
+	d.RecordChunk(t0.Add(2*time.Second), 500_000, 2*time.Second, false, false, 0, true)
+	d.RecordChunk(t0.Add(2100*time.Millisecond), 500_000, 1*time.Millisecond, false, true, 0, true)
+	// Another 2 seconds of misses should still be < 3s since the reset.
+	if triggered, reason := d.RecordChunk(t0.Add(4100*time.Millisecond), 500_000, 2*time.Second, false, false, 0, true); triggered {
+		t.Fatalf("unexpected stall after disk hit reset: %s", reason)
+	}
+}
+
+func TestStallDetector_ReadaheadDryTriggersWithoutBitrate(t *testing.T) {
+	sig := NewStallSignal()
+	// Unknown bitrate (0): throughput check abstains, readahead-dry still works.
+	d := newStreamStallDetector(3*time.Second, 0, true, sig)
+	t0 := time.Date(2026, 12, 18, 20, 0, 0, 0, time.UTC)
+
+	d.RecordChunk(t0.Add(1*time.Second), 500_000, 1*time.Second, false, false, 0, true)
+	if sig.Stalled() {
+		t.Fatal("should not trigger at 1s")
+	}
+	// A healthy readahead hit with buffer ahead clears drySince.
+	d.RecordChunk(t0.Add(2*time.Second), 500_000, 1*time.Millisecond, true, false, 3, true)
+	// Now sustain misses for 3s.
+	d.BeginWait(t0.Add(2500*time.Millisecond), true)
+	if triggered, _ := d.CheckInFlight(t0.Add(4*time.Second)); triggered {
+		t.Fatal("should not trigger at 1.5s dry")
+	}
+	triggered, reason := d.CheckInFlight(t0.Add(5500 * time.Millisecond))
+	if !triggered || reason != StallReasonReadaheadDry {
+		t.Fatalf("triggered=%v reason=%q, want true/%q", triggered, reason, StallReasonReadaheadDry)
+	}
+}
+
+type stallTestSource struct {
+	key         string
+	chunks      [][]byte
+	exactSizes  bool
+	exactPrefix int
+	bitrateBps  int64
+	steady      int
+	maxWorkers  int
+
+	fetchFn    func(ctx context.Context, ref ChunkRef, class FetchClass) ([]byte, error)
+	fallbackFn func(ctx context.Context, start, end int64) (VerifiedRangeStream, error)
+}
+
+func (s *stallTestSource) Key() string      { return s.key }
+func (s *stallTestSource) ExactSizes() bool { return s.exactSizes }
+func (s *stallTestSource) BitrateBps() int64 {
+	return s.bitrateBps
+}
+func (s *stallTestSource) SteadyWorkers() int { return s.steady }
+func (s *stallTestSource) MaxWorkers() int    { return s.maxWorkers }
+func (s *stallTestSource) ExactPrefixChunks() int {
+	return s.exactPrefix
+}
+func (s *stallTestSource) Chunks() []ChunkRef {
+	refs := make([]ChunkRef, len(s.chunks))
+	for i, ch := range s.chunks {
+		refs[i] = ChunkRef{Index: i, Key: string(rune('a' + i)), Size: int64(len(ch))}
+	}
+	return refs
+}
+func (s *stallTestSource) Fetch(ctx context.Context, ref ChunkRef, class FetchClass) ([]byte, error) {
+	if s.fetchFn != nil {
+		return s.fetchFn(ctx, ref, class)
+	}
+	return append([]byte(nil), s.chunks[ref.Index]...), nil
+}
+func (s *stallTestSource) OpenVerifiedFallback(ctx context.Context, start, end int64) (VerifiedRangeStream, error) {
+	if s.fallbackFn != nil {
+		return s.fallbackFn(ctx, start, end)
+	}
+	return nil, ErrStallFallbackUnavailable
+}
+
+type sliceRangeStream struct {
+	data []byte
+}
+
+func (s *sliceRangeStream) StreamTo(ctx context.Context, w io.Writer) (int64, error) {
+	n, err := w.Write(s.data)
+	return int64(n), err
+}
+
+func TestStreamStall_WatchdogTriggersInFlightAndFallbackTakesOver(t *testing.T) {
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 256) // 4096 bytes
+	chunks := [][]byte{
+		payload[0:1024],
+		payload[1024:2048],
+		payload[2048:3072],
+		payload[3072:4096],
+	}
+
+	var sawSignal atomic.Bool
+	var fallbackOpened atomic.Int32
+	src := &stallTestSource{
+		key:        "stall-fallback-test",
+		chunks:     chunks,
+		exactSizes: false,
+		bitrateBps: 80_000_000,
+		fetchFn: func(ctx context.Context, ref ChunkRef, class FetchClass) ([]byte, error) {
+			if sig := StallSignalFromContext(ctx); sig != nil {
+				sawSignal.Store(true)
+			}
+			// Simulate hung primary NNTP source until cancelled.
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		fallbackFn: func(ctx context.Context, start, end int64) (VerifiedRangeStream, error) {
+			fallbackOpened.Add(1)
+			return &sliceRangeStream{data: payload[start : end+1]}, nil
+		},
+	}
+
+	cache := New(Config{
+		ReadaheadEnabled:     true,
+		ReadaheadWorkers:     2,
+		ReadaheadMaxSegments: 4,
+		MinBufferSegments:    1,
+		DiskCachePath:        t.TempDir(),
+		DiskCacheSizeMB:      8,
+		StallWindow:          60 * time.Millisecond,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer cache.Close()
+
+	rec := httptest.NewRecorder()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := cache.Stream(ctx, src, ModeDisk, int64(len(payload)), rec, "", 1); err != nil {
+		t.Fatalf("Stream error: %v", err)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload) {
+		t.Fatalf("body length=%d, content mismatch against expected %d bytes", rec.Body.Len(), len(payload))
+	}
+	if !sawSignal.Load() {
+		t.Fatal("expected StallSignal to propagate through fetchCoalesced to Fetch")
+	}
+	if fallbackOpened.Load() != 1 {
+		t.Fatalf("fallbackOpened = %d, want 1", fallbackOpened.Load())
+	}
+	if got := cache.SnapshotMap()["stream_stalls"].(int64); got < 1 {
+		t.Fatalf("stream_stalls = %d, want >= 1", got)
+	}
+}
+
+func TestStreamStall_FallbackAbstainFallsBackToParallelFetch(t *testing.T) {
+	payload := bytes.Repeat([]byte("abcdefgh"), 256) // 2048 bytes
+	chunks := [][]byte{payload[0:1024], payload[1024:2048]}
+
+	var fallbackCalls atomic.Int32
+	src := &stallTestSource{
+		key:        "stall-abstain-test",
+		chunks:     chunks,
+		exactSizes: false,
+		bitrateBps: 80_000_000,
+		fetchFn: func(ctx context.Context, ref ChunkRef, class FetchClass) ([]byte, error) {
+			sig := StallSignalFromContext(ctx)
+			if sig == nil {
+				return nil, errors.New("missing stall signal")
+			}
+			// Block until stall signal fires, then simulate secondary provider winning fast.
+			select {
+			case <-sig.Done():
+				time.Sleep(15 * time.Millisecond)
+				return append([]byte(nil), chunks[ref.Index]...), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+		fallbackFn: func(ctx context.Context, start, end int64) (VerifiedRangeStream, error) {
+			fallbackCalls.Add(1)
+			return nil, ErrStallFallbackUnavailable
+		},
+	}
+
+	cache := New(Config{
+		ReadaheadEnabled: false,
+		DiskCachePath:    t.TempDir(),
+		DiskCacheSizeMB:  8,
+		StallWindow:      50 * time.Millisecond,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer cache.Close()
+
+	rec := httptest.NewRecorder()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := cache.Stream(ctx, src, ModeDisk, int64(len(payload)), rec, "", 1); err != nil {
+		t.Fatalf("Stream error: %v", err)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload) {
+		t.Fatalf("body mismatch: got %d bytes", rec.Body.Len())
+	}
+	// Abstain is cached for the rest of the stream so chunk 1 doesn't re-probe.
+	if got := fallbackCalls.Load(); got != 1 {
+		t.Fatalf("fallbackCalls = %d, want 1 (cached abstain)", got)
+	}
+}
+
+func TestStreamStall_AbstainsCrossLaneOnInexactMidFileOffset(t *testing.T) {
+	payload := bytes.Repeat([]byte("xyz12345"), 512) // 4096 bytes
+	chunks := [][]byte{
+		payload[0:1024],
+		payload[1024:2048],
+		payload[2048:3072],
+		payload[3072:4096],
+	}
+
+	var fallbackCalls atomic.Int32
+	var mu sync.Mutex
+	calls := 0
+	src := &stallTestSource{
+		key:         "stall-inexact-offset",
+		chunks:      chunks,
+		exactSizes:  false,
+		exactPrefix: 0, // chunks 0..1 offsets NOT recorded
+		bitrateBps:  80_000_000,
+		fetchFn: func(ctx context.Context, ref ChunkRef, class FetchClass) ([]byte, error) {
+			mu.Lock()
+			calls++
+			c := calls
+			mu.Unlock()
+			if c == 1 {
+				// First chunk of the mid-file range succeeds fast (emitted > 0).
+				return append([]byte(nil), chunks[ref.Index]...), nil
+			}
+			// Second chunk stalls until stall signal fires, then returns via NNTP failover.
+			sig := StallSignalFromContext(ctx)
+			select {
+			case <-sig.Done():
+				return append([]byte(nil), chunks[ref.Index]...), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+		fallbackFn: func(ctx context.Context, start, end int64) (VerifiedRangeStream, error) {
+			fallbackCalls.Add(1)
+			return &sliceRangeStream{data: payload[start : end+1]}, nil
+		},
+	}
+
+	cache := New(Config{
+		ReadaheadEnabled: false,
+		DiskCachePath:    t.TempDir(),
+		DiskCacheSizeMB:  8,
+		StallWindow:      50 * time.Millisecond,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer cache.Close()
+
+	rec := httptest.NewRecorder()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	// Start mid-file at chunk 2 (bytes 2048-4095). Chunk 2 succeeds (emitted=1024),
+	// then chunk 3 stalls: because exactPrefix=0 < work[0]=2 and emitted>0,
+	// cross-lane whole-range fallback must abstain rather than guess the seam offset.
+	if err := cache.Stream(ctx, src, ModeNone, int64(len(payload)), rec, "bytes=2048-4095", 1); err != nil {
+		t.Fatalf("Stream error: %v", err)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload[2048:4096]) {
+		t.Fatalf("body mismatch: got %d bytes", rec.Body.Len())
+	}
+	if fallbackCalls.Load() != 0 {
+		t.Fatalf("fallbackCalls = %d, want 0 for inexact mid-file offset after emitted > 0", fallbackCalls.Load())
+	}
+}

@@ -33,6 +33,7 @@ var tuningKeys = map[string]bool{
 	"HARRBOR_STREAM_CHUNK_SIZE_MB":              true,
 	"HARRBOR_STREAM_MIN_BUFFER_SEGMENTS":        true,
 	"HARRBOR_STREAM_READAHEAD_WORKERS":          true,
+	"HARRBOR_STREAM_STALL_WINDOW_SEC":           true,
 	"HARRBOR_READAHEAD_SEEK_WIDEN_MS":           true,
 	"HARRBOR_NNTP_CONNECTIONS":                  true,
 	"HARRBOR_NNTP_STRIPE":                       true,
@@ -361,6 +362,9 @@ func ValidateTuning(values map[string]string) error {
 			if key == "HARRBOR_STREAM_MIN_BUFFER_SEGMENTS" {
 				minimum = 0
 			}
+			if key == "HARRBOR_STREAM_STALL_WINDOW_SEC" {
+				minimum = 0
+			}
 			if key == "HARRBOR_NNTP_PREWARM_BYTES" {
 				minimum = 0
 			}
@@ -455,6 +459,9 @@ func applyTuning(cfg *Config, values map[string]string) {
 	}
 	if value, ok := tuningInt(values, "HARRBOR_READAHEAD_SEEK_WIDEN_MS"); ok {
 		cfg.Cache.ReadaheadSeekWidenMS = value
+	}
+	if value, ok := tuningInt(values, "HARRBOR_STREAM_STALL_WINDOW_SEC"); ok {
+		cfg.Cache.StallWindowSec = value
 	}
 	if value, ok := tuningInt(values, "HARRBOR_NNTP_CONNECTIONS"); ok {
 		cfg.NNTP.Connections = value

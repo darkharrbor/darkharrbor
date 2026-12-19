@@ -147,6 +147,13 @@ type cdnChunkSource struct {
 	// TS-7.2 rung 5. Nil for every caller unless a Ready torrent file has a
 	// native proof domain and cross-lane recovery is explicitly enabled.
 	crossLaneRecover func(context.Context, int64, int64) (torrentCrossLaneResult, error)
+
+	// bitrateBps is an optional media bitrate (bits/sec) for stall detection.
+	bitrateBps int64
+	// stallAdopted is set once a stall-triggered alternate provider has been
+	// adopted into c.url/c.reresolve, avoiding redundant parallel failover on
+	// every subsequent window. Guarded by c.mu.
+	stallAdopted bool
 }
 
 const (
@@ -311,6 +318,27 @@ func initCDNSource(ctx context.Context, cdnURL string, windowBytes int64, rereso
 
 func (c *cdnChunkSource) Key() string      { return c.key }
 func (c *cdnChunkSource) ExactSizes() bool { return true }
+func (c *cdnChunkSource) BitrateBps() int64 {
+	return c.bitrateBps
+}
+
+func (c *cdnChunkSource) isStallAdopted() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stallAdopted
+}
+
+// streamBitrateForItem returns the persisted media bitrate (bits/sec) when
+// MediaFacts describes fileID (or is single-file), else 0.
+func streamBitrateForItem(item *store.Item, fileID string) int64 {
+	if item == nil || item.Metadata.MediaFacts == nil || item.Metadata.MediaFacts.BitRate <= 0 {
+		return 0
+	}
+	if item.Metadata.MediaFactsFileID != "" && fileID != "" && item.Metadata.MediaFactsFileID != fileID {
+		return 0
+	}
+	return item.Metadata.MediaFacts.BitRate
+}
 
 // MaxWorkers implements rangecache.WorkerLimiter. CDN fetches are fast but
 // concurrent requests to the same node trigger per-IP 429s. Default is 1;
@@ -396,6 +424,185 @@ func (c *cdnChunkSource) Fetch(ctx context.Context, ref rangecache.ChunkRef, cla
 	}
 	end := start + ref.Size - 1
 
+	if stall := rangecache.StallSignalFromContext(ctx); stall != nil && !c.isStallAdopted() && (len(c.altCandidates) > 0 || c.crossLaneRecover != nil) {
+		return c.fetchWithStallFailover(ctx, stall, ref, start, end)
+	}
+	return c.fetchStandard(ctx, ref, start, end)
+}
+
+func (c *cdnChunkSource) tryAltProviders(ctx context.Context, start, end int64, markStallAdopted bool) ([]byte, bool) {
+	for _, cand := range c.altCandidates {
+		cand := cand
+		var data []byte
+		altLadder := ladder.New(c.gov, ladder.Rung{
+			Name:        rungAltProviderName(cand.name),
+			Op:          c.govOp,
+			Priority:    accountgov.PriorityRecovery,
+			MaxAttempts: 1,
+			Attempt: func(attemptCtx context.Context) error {
+				resolveFn, cerr := c.confirmAltCandidate(attemptCtx, cand)
+				if cerr != nil {
+					return outcome.Permanent(fmt.Errorf("cdn source: altprovider %s confirm: %w", cand.name, cerr))
+				}
+				newURL, rerr := resolveFn(attemptCtx)
+				if rerr != nil {
+					return outcome.Permanent(fmt.Errorf("cdn source: altprovider %s resolve: %w", cand.name, rerr))
+				}
+				if newURL == "" {
+					return outcome.Permanent(fmt.Errorf("cdn source: altprovider %s resolve returned empty URL", cand.name))
+				}
+				d, st, _, ferr := c.doRangeAt(attemptCtx, newURL, start, end, "alternate")
+				if ferr != nil {
+					return ferr
+				}
+				if st != http.StatusOK && st != http.StatusPartialContent {
+					return outcome.Permanent(fmt.Errorf("cdn source: altprovider %s window %d-%d status %d", cand.name, start, end, st))
+				}
+				// TS-3.4 (T12): never adopt an alternate provider whose
+				// bytes fail verification -- a corrupt rung-4 candidate is
+				// exactly as disqualifying as one that returns a bad status.
+				if !c.verifyPieceWindow(start, d) {
+					return outcome.Permanent(fmt.Errorf("cdn source: altprovider %s window %d-%d corrupt (T12)", cand.name, start, end))
+				}
+				// Adopt: this alternate provider becomes the current source
+				// for the remainder of this incident, and every later
+				// window in this stream, exactly as the frozen T3 spec's
+				// "resolve + continue byte-exact ... playback continues on
+				// the alternate" describes.
+				c.mu.Lock()
+				c.url = newURL
+				c.reresolve = resolveFn
+				c.reresolved = false
+				if markStallAdopted {
+					c.stallAdopted = true
+				}
+				c.mu.Unlock()
+				data = d
+				return nil
+			},
+		})
+		res4, _ := altLadder.Run(ctx, c.session)
+		c.logRungOutcome(rungAltProviderName(cand.name), res4)
+		if res4.Succeeded {
+			return data, true
+		}
+	}
+	return nil, false
+}
+
+func (c *cdnChunkSource) tryCrossLane(ctx context.Context, start, end, expectedSize int64) ([]byte, bool, error) {
+	if c.crossLaneRecover == nil {
+		return nil, false, nil
+	}
+	recovered, recoverErr := c.crossLaneRecover(ctx, start, end)
+	if recoverErr == nil && int64(len(recovered.data)) == expectedSize {
+		log := c.log
+		if log == nil {
+			log = slog.Default()
+		}
+		log.Info("torrent: cross-lane recovery accepted",
+			"blocks", recovered.blocks,
+			"nntp_blocks", recovered.nntpBlocks,
+			"http_blocks", recovered.httpBlocks,
+			"bytes", recovered.bytes,
+		)
+		return recovered.data, true, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	return nil, false, nil
+}
+
+// fetchWithStallFailover runs the normal primary fetch and, if the stream is
+// already stalled or stalls mid-fetch, races alternate debrid providers and
+// proof-gated cross-lane recovery in parallel so whichever delivers verified
+// bytes first wins.
+func (c *cdnChunkSource) fetchWithStallFailover(ctx context.Context, stall *rangecache.StallSignal, ref rangecache.ChunkRef, start, end int64) ([]byte, error) {
+	type fetchRes struct {
+		data []byte
+		err  error
+	}
+	raceCtx, raceCancel := context.WithCancel(ctx)
+	defer raceCancel()
+
+	primaryCh := make(chan fetchRes, 1)
+	go func() {
+		d, err := c.fetchStandard(raceCtx, ref, start, end)
+		primaryCh <- fetchRes{data: d, err: err}
+	}()
+
+	var altCh chan fetchRes
+	startAlt := func() {
+		if altCh != nil {
+			return
+		}
+		altCh = make(chan fetchRes, 1)
+		go func() {
+			if d, ok := c.tryAltProviders(raceCtx, start, end, true); ok {
+				altCh <- fetchRes{data: d}
+				return
+			}
+			if d, ok, err := c.tryCrossLane(raceCtx, start, end, ref.Size); ok {
+				altCh <- fetchRes{data: d}
+				return
+			} else if err != nil {
+				altCh <- fetchRes{err: err}
+				return
+			}
+			altCh <- fetchRes{err: rangecache.ErrStallFallbackUnavailable}
+		}()
+	}
+
+	if stall.Stalled() {
+		startAlt()
+	}
+
+	for {
+		var stallCh <-chan struct{}
+		if altCh == nil {
+			stallCh = stall.Done()
+		}
+		select {
+		case <-ctx.Done():
+			raceCancel()
+			return nil, ctx.Err()
+		case <-stallCh:
+			startAlt()
+		case res := <-primaryCh:
+			if res.err == nil {
+				raceCancel()
+				return res.data, nil
+			}
+			if altCh != nil {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case ares := <-altCh:
+					if ares.err == nil {
+						return ares.data, nil
+					}
+				}
+			}
+			return nil, res.err
+		case ares := <-altCh:
+			if ares.err == nil {
+				raceCancel()
+				return ares.data, nil
+			}
+			// Alternates/cross-lane unavailable; wait for the primary path.
+			altCh = nil
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case res := <-primaryCh:
+				return res.data, res.err
+			}
+		}
+	}
+}
+
+func (c *cdnChunkSource) fetchStandard(ctx context.Context, ref rangecache.ChunkRef, start, end int64) ([]byte, error) {
 	var (
 		data   []byte
 		status int
@@ -492,84 +699,19 @@ func (c *cdnChunkSource) Fetch(ctx context.Context, ref rangecache.ChunkRef, cla
 	if res2.Succeeded {
 		return data, nil
 	}
-
 	// TS-2.2 rung 4: bounded alternate-provider same-hash midstream
 	// failover. altCandidates is nil for every caller except real playback
-	// (streamViaCache), so this loop is a structural no-op there --
-	// identical to pre-TS-2.2 behavior (return the rung-3 error).
-	for _, cand := range c.altCandidates {
-		cand := cand
-		altLadder := ladder.New(c.gov, ladder.Rung{
-			Name:        rungAltProviderName(cand.name),
-			Op:          c.govOp,
-			Priority:    accountgov.PriorityRecovery,
-			MaxAttempts: 1,
-			Attempt: func(attemptCtx context.Context) error {
-				resolveFn, cerr := c.confirmAltCandidate(attemptCtx, cand)
-				if cerr != nil {
-					return outcome.Permanent(fmt.Errorf("cdn source: altprovider %s confirm: %w", cand.name, cerr))
-				}
-				newURL, rerr := resolveFn(attemptCtx)
-				if rerr != nil {
-					return outcome.Permanent(fmt.Errorf("cdn source: altprovider %s resolve: %w", cand.name, rerr))
-				}
-				if newURL == "" {
-					return outcome.Permanent(fmt.Errorf("cdn source: altprovider %s resolve returned empty URL", cand.name))
-				}
-				d, st, _, ferr := c.doRangeAt(attemptCtx, newURL, start, end, "alternate")
-				if ferr != nil {
-					return ferr
-				}
-				if st != http.StatusOK && st != http.StatusPartialContent {
-					return outcome.Permanent(fmt.Errorf("cdn source: altprovider %s window %d-%d status %d", cand.name, start, end, st))
-				}
-				// TS-3.4 (T12): never adopt an alternate provider whose
-				// bytes fail verification -- a corrupt rung-4 candidate is
-				// exactly as disqualifying as one that returns a bad status.
-				if !c.verifyPieceWindow(start, d) {
-					return outcome.Permanent(fmt.Errorf("cdn source: altprovider %s window %d-%d corrupt (T12)", cand.name, start, end))
-				}
-				// Adopt: this alternate provider becomes the current source
-				// for the remainder of this incident, and every later
-				// window in this stream, exactly as the frozen T3 spec's
-				// "resolve + continue byte-exact ... playback continues on
-				// the alternate" describes.
-				c.mu.Lock()
-				c.url = newURL
-				c.reresolve = resolveFn
-				c.reresolved = false
-				c.mu.Unlock()
-				data = d
-				return nil
-			},
-		})
-		res4, _ := altLadder.Run(ctx, c.session)
-		c.logRungOutcome(rungAltProviderName(cand.name), res4)
-		if res4.Succeeded {
-			return data, nil
-		}
+	// (streamViaCache), so this is a structural no-op there -- identical to
+	// pre-TS-2.2 behavior (return the rung-3 error).
+	if d, ok := c.tryAltProviders(ctx, start, end, false); ok {
+		return d, nil
 	}
-
 	// TS-7.2 rung 5: the shared XR coordinator owns recovery-priority
 	// admission and proof verification. A nil callback is the pre-row no-op.
-	if c.crossLaneRecover != nil {
-		recovered, recoverErr := c.crossLaneRecover(ctx, start, end)
-		if recoverErr == nil && int64(len(recovered.data)) == ref.Size {
-			log := c.log
-			if log == nil {
-				log = slog.Default()
-			}
-			log.Info("torrent: cross-lane recovery accepted",
-				"blocks", recovered.blocks,
-				"nntp_blocks", recovered.nntpBlocks,
-				"http_blocks", recovered.httpBlocks,
-				"bytes", recovered.bytes,
-			)
-			return recovered.data, nil
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if d, ok, err := c.tryCrossLane(ctx, start, end, ref.Size); ok {
+		return d, nil
+	} else if err != nil {
+		return nil, err
 	}
 	return nil, lastRungErr(res2)
 }
@@ -952,6 +1094,12 @@ func (s *Server) streamViaCache(w http.ResponseWriter, r *http.Request, item *st
 	workers := s.cfg.Cache.StreamReadaheadWorkers
 	if s.experienceSvc != nil {
 		workers = s.experienceSvc.Workers(src, workers)
+		if bps := s.experienceSvc.BitrateBps(src); bps > 0 {
+			src.bitrateBps = bps
+		}
+	}
+	if src.bitrateBps <= 0 {
+		src.bitrateBps = streamBitrateForItem(item, fileID)
 	}
 	if workers > 0 {
 		src.maxWorkers = workers

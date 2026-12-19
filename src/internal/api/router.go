@@ -3288,6 +3288,9 @@ func (s *Server) handleStreamProxy(w http.ResponseWriter, r *http.Request) {
 		if idx, idxErr := strconv.Atoi(fileID); idxErr == nil && idx >= 0 {
 			fileIndex = idx
 		}
+		if bps := streamBitrateForItem(item, fileID); bps > 0 {
+			ctx = rangecache.WithStreamBitrate(ctx, bps)
+		}
 		s.prefetchNNTPSeek(ctx, item, usenetProv, fileIndex, contentKey, r.Header.Get("Range"))
 		if item.IsRARSplit() {
 			s.log.Info("stream: nntp RAR play started",
