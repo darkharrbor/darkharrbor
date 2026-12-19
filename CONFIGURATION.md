@@ -1721,7 +1721,7 @@ separate, less-checked path.
 |---|---|---|
 | `HARRBOR_PROWLARR_BASE_URL` | (sealed) | Prowlarr URL (enables selection mode) |
 | `HARRBOR_PROWLARR_API_KEY` | (sealed) | Prowlarr API key |
-| `HARRBOR_PROWLARR_INDEXER_IDS` | (all) | Optional indexer ID filter |
+| `HARRBOR_PROWLARR_INDEXER_IDS` | (all enabled, except DarkHarrbor's own) | Optional TV/movie indexer ID filter; unset resolves to the explicit list of enabled indexers, so per-source budgets still apply |
 | `HARRBOR_PROWLARR_MEDIA_TAG` | (none) | Prowlarr tag whose indexers serve music, audiobook and e-book searches |
 | `HARRBOR_PROWLARR_MEDIA_INDEXER_IDS` | (none) | Optional music/book indexer ID list; wins over the tag |
 | `HARRBOR_PROWLARR_SOURCE_DAILY_LIMITS` | (none) | Comma-separated indexer ID:daily search count pairs, e.g. `25:5000,26:1000` |
@@ -1786,6 +1786,12 @@ and cover images are published. Allow up to 30 minutes for acquisition.
 with `id`, `title`, `channel`, and `duration`. Search and download share the
 unsigned yt-dlp pacing gate. A 429 pauses the source for an hour. The catalog
 app should choose a matching candidate before requesting materialization.
+A `youtube_url` request must list exactly one track (one video is one track).
+DarkHarrbor overwrites the video's embedded artist, title and (when given)
+album tags with that track's catalog values, then still checks duration and
+any fingerprint against the downloaded audio. An NZB source must name at least
+one allowed file in its subjects (quoted, or a bare `name.ext` token); a cached
+torrent that is not ready on one cache lane is tried on the next.
 The container includes yt-dlp, its local EJS solver, Node, ffmpeg, Chromaprint
 and 7zip. The music library is real files under the existing data mount.
 
