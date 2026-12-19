@@ -60,7 +60,10 @@ elif docker image inspect "$image" >/dev/null 2>&1; then
 fi
 
 # Fast-forward (or create) main at origin/main and check it out; the old branch keeps its commits.
-git checkout --quiet -B main "$target"
+# --no-overwrite-ignore: an ignored local file that origin/main now tracks stops the deploy instead
+# of being replaced (git's default would overwrite it). -B leaves main unmoved when checkout fails.
+git checkout --quiet --no-overwrite-ignore -B main "$target" \
+    || die "checkout of origin/main would overwrite local files; move them aside first"
 git branch --quiet --set-upstream-to=origin/main main
 say "checkout on main at $(git rev-parse --short HEAD), tracking origin/main"
 

@@ -181,6 +181,21 @@ check "inspectfail: no latest fallback" bash -c '! grep -q "docker image tag dar
 check "inspectfail: no build" bash -c '! grep -q "docker build" "$1"' _ "$STUB_LOG"
 check "inspectfail: still on release" [ "$(git -C "$live" symbolic-ref --short HEAD)" = release ]
 
+# 13. An ignored local file that origin/main starts tracking: stops, local copy kept, main unmoved.
+live=$(setup ignored)
+export STUB_LOG=$live/../docker.log
+(cd "$live/../seed" && echo defaults >runtime.conf && git add runtime.conf && git commit -qm conf && git push -q origin HEAD:main)
+echo runtime.conf >>"$live/.git/info/exclude"
+echo local-settings >"$live/runtime.conf"
+before=$(git -C "$live" rev-parse main)
+out=$(cd "$live" && bash "$script" 2>&1)
+rc=$?
+check "ignored: exit non-zero" [ "$rc" != 0 ]
+check "ignored: local file kept" [ "$(cat "$live/runtime.conf")" = local-settings ]
+check "ignored: main unmoved" [ "$(git -C "$live" rev-parse main)" = "$before" ]
+check "ignored: still on release" [ "$(git -C "$live" symbolic-ref --short HEAD)" = release ]
+check "ignored: no build" bash -c '! grep -q "docker build" "$1"' _ "$STUB_LOG"
+
 # 9. No container yet: rollback tag falls back to the existing latest image.
 live=$(setup fresh)
 export STUB_LOG=$live/../docker.log
