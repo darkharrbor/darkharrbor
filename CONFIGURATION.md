@@ -1703,6 +1703,8 @@ separate, less-checked path.
 | `HARRBOR_PROWLARR_BASE_URL` | (sealed) | Prowlarr URL (enables selection mode) |
 | `HARRBOR_PROWLARR_API_KEY` | (sealed) | Prowlarr API key |
 | `HARRBOR_PROWLARR_INDEXER_IDS` | (all) | Optional indexer ID filter |
+| `HARRBOR_PROWLARR_MEDIA_TAG` | (none) | Prowlarr tag whose indexers serve music, audiobook and e-book searches |
+| `HARRBOR_PROWLARR_MEDIA_INDEXER_IDS` | (none) | Optional music/book indexer ID list; wins over the tag |
 
 When both are set, DarkHarrbor fans searches to Prowlarr, prefilters by cache
 status, and returns only releases that an enabled lane can fulfill. The arr
@@ -1714,6 +1716,21 @@ the key against Prowlarr's v1 status endpoint and `darkharrbor doctor` repeats
 that authenticated check. Other images and multiple simultaneous Prowlarr
 upstreams are not inferred; use one manual endpoint when connector extraction
 is unavailable.
+
+**Music and books:** DarkHarrbor's Torznab feed also answers `t=music`
+(`q`, `artist`, `album`), `t=book` (`q`, `author`, `title`) and `t=search`
+with audio (3000, 3010, 3030, 3040) or book (7000, 7020) categories. Those
+searches go only to the music/book indexers: `HARRBOR_PROWLARR_MEDIA_INDEXER_IDS`
+when set, else the indexers carrying `HARRBOR_PROWLARR_MEDIA_TAG` (no
+indexers if that tag does not exist), else every enabled indexer whose
+Prowlarr capabilities list an audio or book category. TV and movie searches
+keep using `HARRBOR_PROWLARR_INDEXER_IDS` and are unchanged. The fields are
+joined into one text query, because some indexers (DrunkenSlug) have no
+structured audio search. `darkharrbor prowlarr-media-tag [--label NAME]`
+creates the tag (default `darkharrbor-media`) and seeds it with the enabled
+indexers that carry those categories; an existing tag is never changed, so
+indexers you remove from it stay removed. Set `HARRBOR_PROWLARR_MEDIA_TAG` to
+the same label afterwards.
 
 **Topology:** register DarkHarrbor as `Torznab` at `/torznab/torrent-only` and
 `Newznab` at `/torznab/usenet-only` in each arr (not a single combined feed —

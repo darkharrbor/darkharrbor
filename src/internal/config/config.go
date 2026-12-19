@@ -468,6 +468,13 @@ type Config struct {
 		// IDs. Empty => all enabled indexers except DH's own (loop-safety, resolved
 		// by matching DH's base URL in the indexer list).
 		IndexerIDs []int
+		// MediaTag names the Prowlarr tag whose indexers serve music, audiobook
+		// and e-book searches (D-191, NEXT #2654). Empty => indexers whose
+		// capabilities carry audio (3000) or book (7000) categories.
+		MediaTag string
+		// MediaIndexerIDs pins the music/book fan-out to these IDs; it wins
+		// over MediaTag. TV and movie searches never use either.
+		MediaIndexerIDs []int
 	}
 
 	Probe struct {
@@ -1388,6 +1395,15 @@ func applyEnv(cfg *Config) {
 		for _, part := range strings.Split(v, ",") {
 			if n, err := strconv.Atoi(strings.TrimSpace(part)); err == nil {
 				cfg.Prowlarr.IndexerIDs = append(cfg.Prowlarr.IndexerIDs, n)
+			}
+		}
+	}
+	setString(&cfg.Prowlarr.MediaTag, "HARRBOR_PROWLARR_MEDIA_TAG")
+	if v := strings.TrimSpace(os.Getenv("HARRBOR_PROWLARR_MEDIA_INDEXER_IDS")); v != "" {
+		cfg.Prowlarr.MediaIndexerIDs = cfg.Prowlarr.MediaIndexerIDs[:0]
+		for _, part := range strings.Split(v, ",") {
+			if n, err := strconv.Atoi(strings.TrimSpace(part)); err == nil {
+				cfg.Prowlarr.MediaIndexerIDs = append(cfg.Prowlarr.MediaIndexerIDs, n)
 			}
 		}
 	}

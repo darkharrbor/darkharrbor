@@ -128,6 +128,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "reconcile-arr" {
 		os.Exit(runArrReconcileCommand(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "prowlarr-media-tag" {
+		os.Exit(runProwlarrMediaTagCommand(os.Args[2:]))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "restore" {
 		os.Exit(runRestoreCommand(os.Args[2:]))
 	}
@@ -6764,6 +6767,7 @@ func printCLIUsage(w io.Writer) {
 	fmt.Fprintln(w, "  configure             Runtime editor; --existing-aiostreams connects an existing stack")
 	fmt.Fprintln(w, "  seal                  Seal KEY=VALUE lines from stdin into an encrypted secrets file")
 	fmt.Fprintln(w, "  reconcile-arr         Re-apply DarkHarrbor client/indexer registration to the Arrs")
+	fmt.Fprintln(w, "  prowlarr-media-tag    Create and seed the Prowlarr tag for music/book indexers")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Diagnostics")
 	fmt.Fprintln(w, "  doctor                Full health report; -json for machine output. Exit 1 on any FAIL")

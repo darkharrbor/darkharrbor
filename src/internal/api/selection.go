@@ -40,6 +40,9 @@ type selectionSearchResult struct {
 }
 
 func (s *Server) selectionSearch(r *http.Request, q url.Values, searchType string) selectionSearchResult {
+	if isMediaSearchType(searchType) {
+		return s.mediaSelectionSearch(r, q, searchType)
+	}
 	ctx := r.Context()
 	text := strings.TrimSpace(q.Get("q"))
 	season := parseIntParam(q.Get("season"))

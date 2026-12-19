@@ -74,10 +74,19 @@ func (s *Server) handleTorznab(w http.ResponseWriter, r *http.Request) {
 		s.torznabSearch(w, r, "movie", protoOnly)
 	case "tvsearch":
 		s.torznabSearch(w, r, "tv", protoOnly)
+	case "music":
+		s.torznabSearch(w, r, searchTypeMusic, protoOnly)
+	case "book":
+		s.torznabSearch(w, r, searchTypeBook, protoOnly)
 	case "search":
 		// Generic text search: t does not say movie vs tv, so derive it from
-		// the requested categories (Radarr sends 2xxx, Sonarr 5xxx).
-		s.torznabSearch(w, r, searchTypeFromCats(q.Get("cat")), protoOnly)
+		// the requested categories (Radarr sends 2xxx, Sonarr 5xxx). A search
+		// for audio (3xxx) or book (7xxx) categories only is the music lane.
+		searchType := mediaSearchTypeFromCats(q.Get("cat"))
+		if searchType == "" {
+			searchType = searchTypeFromCats(q.Get("cat"))
+		}
+		s.torznabSearch(w, r, searchType, protoOnly)
 	default:
 		s.torznabCaps(w)
 	}
@@ -140,6 +149,8 @@ func (s *Server) torznabCaps(w http.ResponseWriter) {
 		Search      attrSearch `xml:"search"`
 		TVSearch    attrSearch `xml:"tv-search"`
 		MovieSearch attrSearch `xml:"movie-search"`
+		MusicSearch attrSearch `xml:"music-search"`
+		BookSearch  attrSearch `xml:"book-search"`
 	}
 	type capsCategory struct {
 		ID   string `xml:"id,attr"`
@@ -184,6 +195,9 @@ func (s *Server) torznabCaps(w http.ResponseWriter) {
 			// synthesis never fired.
 			TVSearch:    attrSearch{Available: "yes", SupportedParams: "q,season,ep"},
 			MovieSearch: attrSearch{Available: "yes", SupportedParams: "q"},
+			// Music lane (NEXT #2654): fields are joined into a text query.
+			MusicSearch: attrSearch{Available: "yes", SupportedParams: "q,artist,album"},
+			BookSearch:  attrSearch{Available: "yes", SupportedParams: "q,author,title"},
 		},
 		Categories: capsCategories{
 			Category: []capsCategory{
@@ -193,6 +207,12 @@ func (s *Server) torznabCaps(w http.ResponseWriter) {
 				{ID: "2000", Name: "Movies"},
 				{ID: "2040", Name: "Movies/HD"},
 				{ID: "2045", Name: "Movies/UHD"},
+				{ID: "3000", Name: "Audio"},
+				{ID: "3010", Name: "Audio/MP3"},
+				{ID: "3030", Name: "Audio/Audiobook"},
+				{ID: "3040", Name: "Audio/Lossless"},
+				{ID: "7000", Name: "Books"},
+				{ID: "7020", Name: "Books/EBook"},
 			},
 		},
 	}
@@ -252,7 +272,7 @@ func (s *Server) torznabSearch(w http.ResponseWriter, r *http.Request, searchTyp
 // isRSSWindowQuery reports whether the request is a parameterless window
 // fetch (arr RSS sync / test search) rather than a targeted search.
 func isRSSWindowQuery(q url.Values) bool {
-	for _, k := range []string{"q", "imdbid", "tvdbid", "tmdbid", "rid", "season", "ep"} {
+	for _, k := range []string{"q", "imdbid", "tvdbid", "tmdbid", "rid", "season", "ep", "artist", "album", "author", "title"} {
 		if strings.TrimSpace(q.Get(k)) != "" {
 			return false
 		}
@@ -342,8 +362,13 @@ func windowSentinelItems(protoOnly, searchType string, offset int) []torznabItem
 		return nil
 	}
 	category := "5000"
-	if searchType == "movie" {
+	switch searchType {
+	case "movie":
 		category = "2000"
+	case searchTypeMusic:
+		category = "3000"
+	case searchTypeBook:
+		category = "7000"
 	}
 	if protoOnly == "usenet" {
 		return []torznabItem{{
@@ -430,6 +455,7 @@ func torznabCacheKey(searchType string, q url.Values) string {
 		q.Get("imdbid"), q.Get("tvdbid"), q.Get("tmdbid"),
 		q.Get("season"), q.Get("ep"), q.Get("q"),
 		q.Get("cat"),
+		q.Get("artist"), q.Get("album"), q.Get("author"), q.Get("title"),
 	}, "|")
 }
 

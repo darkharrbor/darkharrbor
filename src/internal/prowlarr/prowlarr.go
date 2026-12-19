@@ -77,6 +77,15 @@ type indexer struct {
 		Name  string      `json:"name"`
 		Value interface{} `json:"value"`
 	} `json:"fields"`
+	Tags         []int `json:"tags"`
+	Capabilities struct {
+		Categories []indexerCategory `json:"categories"`
+	} `json:"capabilities"`
+}
+
+type indexerCategory struct {
+	ID            int               `json:"id"`
+	SubCategories []indexerCategory `json:"subCategories"`
 }
 
 // New constructs a Prowlarr client. timeout bounds each HTTP call.
