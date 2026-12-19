@@ -418,7 +418,7 @@ func (s *Server) handleMediaFlowStream(w http.ResponseWriter, r *http.Request) {
 	if resp.StatusCode >= 400 && s.log != nil {
 		s.log.Warn("mediaflow upstream returned error status",
 			"destination", mediaFlowDestinationHost(ticket.DestinationURL),
-			"destination_path", mediaFlowDestinationPathShape(ticket.DestinationURL),
+			"destination_path_segments", mediaFlowDestinationPathSegments(ticket.DestinationURL),
 			"status", resp.StatusCode,
 			"owned_route", ownedRoute)
 	}
@@ -1027,19 +1027,20 @@ func copyMediaFlowResponseHeaders(dst, src http.Header) {
 	}
 }
 
-// mediaFlowDestinationPathShape returns the first two path segments of a
-// destination URL for diagnostics, never the query (which may carry signed
-// material) nor deeper segments (which may carry tokens).
-func mediaFlowDestinationPathShape(raw string) string {
+// mediaFlowDestinationPathSegments returns how many path segments a
+// destination URL has, for diagnostics. It never returns segment text: addon
+// and debrid URLs embed API keys and tokens in any segment (often the
+// first), so only the structural count is safe to log.
+func mediaFlowDestinationPathSegments(raw string) int {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return ""
+		return 0
 	}
-	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(parts) > 2 {
-		parts = parts[:2]
+	trimmed := strings.Trim(u.Path, "/")
+	if trimmed == "" {
+		return 0
 	}
-	return "/" + strings.Join(parts, "/")
+	return len(strings.Split(trimmed, "/"))
 }
 
 // mediaFlowTransientRetryDelay is the pause before the single retry of a
