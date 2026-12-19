@@ -13,6 +13,7 @@ import (
 	"github.com/darkharrbor/darkharrbor/internal/accountgov"
 	"github.com/darkharrbor/darkharrbor/internal/ladder"
 	"github.com/darkharrbor/darkharrbor/internal/outcome"
+	"github.com/darkharrbor/darkharrbor/internal/rangecache"
 )
 
 // Config holds NNTP provider configuration (from env vars).
@@ -386,6 +387,7 @@ func fetchArticleWithRetryAtCRCTotal(ctx context.Context, pool *Pool, log *slog.
 	// preserves NS-1.1's exact permanent+exhausted behavior without ever
 	// entering the ladder.
 	rungs := make([]ladder.Rung, 0, len(candidates))
+	eligible := make([]*Pool, 0, len(candidates))
 	rungProviders := make(map[string]string, len(candidates))
 	selectedProvider := ""
 	allKnownMissing := true
@@ -406,6 +408,7 @@ func fetchArticleWithRetryAtCRCTotal(ctx context.Context, pool *Pool, log *slog.
 		if c.health != nil && c != pool && c.health.Backoff(c.providerName) > 0 {
 			continue
 		}
+		eligible = append(eligible, c)
 		cc := c // capture
 		name := rungNameNNTPPrimary
 		if cc != pool {
@@ -436,6 +439,7 @@ func fetchArticleWithRetryAtCRCTotal(ctx context.Context, pool *Pool, log *slog.
 		// Every remaining candidate is in backoff (health false positive
 		// guard failed to keep at least one): fall back to the primary
 		// alone rather than fail with zero rungs attempted.
+		eligible = append(eligible, pool)
 		selectedProvider = pool.providerName
 		rungProviders[rungNameNNTPPrimary] = pool.providerName
 		rungs = append(rungs, ladder.Rung{
@@ -447,6 +451,9 @@ func fetchArticleWithRetryAtCRCTotal(ctx context.Context, pool *Pool, log *slog.
 				return fetchArticleFromPoolTotal(ctx, pool, log, op, segNumber, messageID, verifyCRC, consume)
 			},
 		})
+	}
+	if stall := rangecache.StallSignalFromContext(ctx); stall != nil && len(eligible) >= 2 {
+		return fetchArticleStallAware(ctx, stall, pool, eligible, log, op, segNumber, messageID, postedAt, verifyCRC, consume)
 	}
 	if log != nil {
 		log.Debug("nntp: segment provider selected",

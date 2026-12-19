@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"time"
 
 	archiveparser "github.com/darkharrbor/darkharrbor/internal/archive"
 	"github.com/darkharrbor/darkharrbor/internal/contentproof"
+	"github.com/darkharrbor/darkharrbor/internal/rangecache"
 )
 
 // ErrCrossLaneAbstain identifies every safe rung-5 no-op.
@@ -194,4 +196,139 @@ func recoverCrossLaneSpan(
 	result.spent = acct.spent
 	result.blocks = lastBlock - firstBlock + 1
 	return result, nil
+}
+
+// OpenCrossLaneStream opens a hash-proven cross-lane byte stream covering the
+// exact inclusive range [start, end] using this session's persisted PAR2 IFSC
+// proof domain — requiring zero NNTP reads. It verifies at least the opening
+// block before returning; any abstain returns rangecache.ErrStallFallbackUnavailable
+// without having written any bytes.
+func (s *par2RepairSession) OpenCrossLaneStream(ctx context.Context, start, end int64) (rangecache.VerifiedRangeStream, error) {
+	if s == nil || s.provider == nil || s.provider.crossLaneRecover == nil || s.provider.crossLaneSlot == nil {
+		return nil, rangecache.ErrStallFallbackUnavailable
+	}
+	if s.proof.SliceSize() <= 0 || s.proof.Length() <= 0 {
+		return nil, rangecache.ErrStallFallbackUnavailable
+	}
+	if start < 0 || start >= s.proof.Length() {
+		return nil, rangecache.ErrStallFallbackUnavailable
+	}
+	if end < 0 || end >= s.proof.Length() {
+		end = s.proof.Length() - 1
+	}
+	if end < start {
+		return nil, rangecache.ErrStallFallbackUnavailable
+	}
+	firstBlock := start / s.proof.SliceSize()
+	lastBlock := end / s.proof.SliceSize()
+	firstData, firstProof, firstLane, err := s.fetchVerifiedCrossLaneBlock(ctx, firstBlock)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, rangecache.ErrStallFallbackUnavailable
+	}
+	return &crossLaneRangeStream{
+		session:    s,
+		start:      start,
+		end:        end,
+		firstBlock: firstBlock,
+		lastBlock:  lastBlock,
+		firstData:  firstData,
+		firstProof: firstProof,
+		firstLane:  firstLane,
+	}, nil
+}
+
+func (s *par2RepairSession) fetchVerifiedCrossLaneBlock(ctx context.Context, blockIdx int64) ([]byte, PAR2Proof, contentproof.Lane, error) {
+	select {
+	case s.provider.crossLaneSlot <- struct{}{}:
+		defer func() { <-s.provider.crossLaneSlot }()
+	case <-ctx.Done():
+		return nil, PAR2Proof{}, "", ctx.Err()
+	}
+	blockProof, ok := s.proof.ProofAt(blockIdx * s.proof.SliceSize())
+	if !ok {
+		return nil, PAR2Proof{}, "", fmt.Errorf("%w: IFSC proof is absent", ErrCrossLaneAbstain)
+	}
+	recovered, err := s.provider.crossLaneRecover(ctx, s.itemID, s.targetIdx, s.proof.Length(), blockProof)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, PAR2Proof{}, "", ctx.Err()
+		}
+		return nil, PAR2Proof{}, "", fmt.Errorf("%w: no verified alternate block", ErrCrossLaneAbstain)
+	}
+	if int64(len(recovered.Data)) != blockProof.Length {
+		return nil, PAR2Proof{}, "", fmt.Errorf("%w: alternate block length disagrees", ErrCrossLaneAbstain)
+	}
+	digest, err := blockProof.CandidateDigest(ctx, recovered.Data)
+	if err != nil || !blockProof.DigestEquals(digest) {
+		return nil, PAR2Proof{}, "", fmt.Errorf("%w: alternate block failed IFSC verification", ErrCrossLaneAbstain)
+	}
+	return recovered.Data, blockProof, recovered.Lane, nil
+}
+
+type crossLaneRangeStream struct {
+	session    *par2RepairSession
+	start      int64
+	end        int64
+	firstBlock int64
+	lastBlock  int64
+	firstData  []byte
+	firstProof PAR2Proof
+	firstLane  contentproof.Lane
+}
+
+func (rs *crossLaneRangeStream) StreamTo(ctx context.Context, w io.Writer) (int64, error) {
+	if rs.session.log != nil {
+		rs.session.log.Info("nntp: stall cross-lane fallback active",
+			"event", "nntp_stall_crosslane_active",
+			"lane", string(rs.firstLane),
+			"start", rs.start,
+			"end", rs.end,
+			"blocks", rs.lastBlock-rs.firstBlock+1)
+	}
+	var written int64
+	writeBlock := func(blockIdx int64, data []byte, proof PAR2Proof) error {
+		lo := int64(0)
+		hi := proof.Length
+		if blockIdx == rs.firstBlock {
+			lo = rs.start - proof.Offset
+		}
+		if blockIdx == rs.lastBlock {
+			hi = (rs.end + 1) - proof.Offset
+		}
+		if lo < 0 || hi < lo || hi > int64(len(data)) {
+			return fmt.Errorf("%w: alternate block span disagrees", ErrCrossLaneAbstain)
+		}
+		slice := data[lo:hi]
+		if len(slice) == 0 {
+			return nil
+		}
+		n, err := w.Write(slice)
+		written += int64(n)
+		if err != nil {
+			return err
+		}
+		if n != len(slice) {
+			return io.ErrShortWrite
+		}
+		return nil
+	}
+	if err := writeBlock(rs.firstBlock, rs.firstData, rs.firstProof); err != nil {
+		return written, err
+	}
+	for block := rs.firstBlock + 1; block <= rs.lastBlock; block++ {
+		if err := ctx.Err(); err != nil {
+			return written, err
+		}
+		data, blockProof, _, err := rs.session.fetchVerifiedCrossLaneBlock(ctx, block)
+		if err != nil {
+			return written, err
+		}
+		if err := writeBlock(block, data, blockProof); err != nil {
+			return written, err
+		}
+	}
+	return written, nil
 }

@@ -2081,8 +2081,8 @@ provided every key is on the allowlist. Source of truth: `tuningKeys`,
 `HARRBOR_DISK_CACHE_SIZE_MB`, `HARRBOR_DISK_CACHE_TTL_MIN`,
 `HARRBOR_FULL_EVICT_MODE`, `HARRBOR_FULL_EVICT_TTL_MIN`,
 `HARRBOR_STREAM_CHUNK_SIZE_MB`, `HARRBOR_STREAM_MIN_BUFFER_SEGMENTS`,
-`HARRBOR_STREAM_READAHEAD_WORKERS`, `HARRBOR_READAHEAD_MAX_SEGMENTS`,
-`HARRBOR_READAHEAD_SEEK_WIDEN_MS`
+`HARRBOR_STREAM_READAHEAD_WORKERS`, `HARRBOR_STREAM_STALL_WINDOW_SEC`,
+`HARRBOR_READAHEAD_MAX_SEGMENTS`, `HARRBOR_READAHEAD_SEEK_WIDEN_MS`
 
 **Client edge and strm** -- `HARRBOR_STREMIO_EDGE_MODE`,
 `HARRBOR_STREMIO_CLIENT_BASE_URL`, `HARRBOR_STRM_INSTALLER_ENABLED`
@@ -2120,6 +2120,7 @@ so a value set in Compose is overridden by the same key here.
 | `HARRBOR_NNTP_STRIPE` | `false` | Round-robin healthy NNTP providers per segment (NS-8.4) |
 | `HARRBOR_NNTP_PREWARM_BYTES` | `16777216` | Leading-byte prewarm budget after manifest resolution (16 MiB) |
 | `HARRBOR_READAHEAD_SEEK_WIDEN_MS` | `0` | Milliseconds NNTP readahead stays widened to the pool ceiling after a seek. `0` keeps width pinned at the ceiling always, identical to pre-NS-5.5 behaviour |
+| `HARRBOR_STREAM_STALL_WINDOW_SEC` | `3` | Seconds delivered throughput may stay below a file's bitrate, or read-ahead may stay dry, before stall failover engages (parallel secondary NNTP fetch and/or hash-proven cross-lane copy). `0` disables stall detection |
 
 ## Environment-Only Settings
 

@@ -222,6 +222,11 @@ type Config struct {
 	// case). <=0 disables widening: activeLimit stays pinned at the ceiling
 	// at all times, identical to pre-NS-5.5 behavior.
 	SeekWidenDuration time.Duration
+	// StallWindow bounds how long delivered throughput may stay below the
+	// file's bitrate, or read-ahead may stay dry, before the stream signals
+	// stall failover (parallel secondary NNTP fetch and/or hash-proven
+	// cross-lane fallback). <=0 disables stall detection.
+	StallWindow time.Duration
 }
 
 // readaheadSession holds a background prefetch goroutine and shared buffer
@@ -254,6 +259,7 @@ type readaheadSession struct {
 	steady      int32
 	activeLimit atomic.Int32
 	widenUntil  atomic.Int64 // unix nano deadline; 0 = not currently widened
+	stall       *StallSignal // per-session stall failover signal
 }
 
 // diskEntry tracks one cached chunk on disk. mode records the stream mode
@@ -286,6 +292,10 @@ type Cache struct {
 	pinnedSizeB   int64
 	sweeperCtx    context.Context
 	sweeperCancel context.CancelFunc
+	// raWG counts live readahead goroutines so Close can wait for any
+	// in-progress chunk persist to finish before the caller removes the
+	// disk cache directory.
+	raWG          sync.WaitGroup
 	sweeperDone   chan struct{}
 	sessionMu     sync.Mutex
 	sessions      map[string]*readaheadSession
@@ -294,6 +304,7 @@ type Cache struct {
 	diskHits      atomic.Int64
 	diskMisses    atomic.Int64
 	crossHits     atomic.Int64
+	streamStalls  atomic.Int64
 	// Fixed lane x cold/warm press-play-to-first-byte counters. No labels,
 	// maps, allocations, or background work occur on the hot path.
 	playback [3][2]playbackStat
@@ -456,7 +467,22 @@ func (c *Cache) Close() {
 	}
 	c.sessions = make(map[string]*readaheadSession)
 	c.sessionMu.Unlock()
+	// Wait (bounded) for cancelled readahead goroutines to exit, so none is
+	// still writing a chunk into the cache directory after Close returns.
+	done := make(chan struct{})
+	go func() {
+		c.raWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(closeReadaheadWait):
+		c.log.Warn("rangecache: close timed out waiting for readahead goroutines", "wait", closeReadaheadWait.String())
+	}
 }
+
+// closeReadaheadWait bounds how long Close waits for readahead goroutines.
+const closeReadaheadWait = 5 * time.Second
 
 // raActiveFor reports whether read-ahead runs for a stream in mode m.
 func (c *Cache) raActiveFor(m Mode) bool {
@@ -634,6 +660,7 @@ func (c *Cache) stream(
 				refs:     refs,
 				work:     work,
 				lastUsed: c.now(),
+				stall:    NewStallSignal(),
 			}
 			sess.headCond = sync.NewCond(&sess.mu)
 			atomic.StoreInt64(&sess.writePos, int64(work[0]))
@@ -672,7 +699,11 @@ func (c *Cache) stream(
 			sess.steady = int32(steady)
 			sess.activeLimit.Store(int32(steady))
 			for ra := 0; ra < ceiling; ra++ {
-				go c.readaheadGoroutine(sessCtx, src, mode, refs, &sess.writePos, sess.buf, sess.claimed, &sess.mu, sess.headCond, sess, int32(ra))
+				c.raWG.Add(1)
+				go func(ra int32) {
+					defer c.raWG.Done()
+					c.readaheadGoroutine(sessCtx, src, mode, refs, &sess.writePos, sess.buf, sess.claimed, &sess.mu, sess.headCond, sess, ra)
+				}(int32(ra))
 			}
 			go c.sessionReaper(sessKey, sess)
 			c.log.Debug("rangecache: new readahead session", "key", sessKey[:8], "ns", src.Key(), "ceiling", ceiling, "steady", steady)
@@ -735,7 +766,39 @@ func (c *Cache) stream(
 			c.log.Debug("rangecache: reusing readahead session", "key", sessKey[:8], "ns", src.Key())
 		}
 		c.sessionMu.Unlock()
+	}
 
+	var stall *StallSignal
+	if sess != nil {
+		stall = sess.stall
+	} else if c.cfg.StallWindow > 0 {
+		stall = NewStallSignal()
+	}
+	var bitrateBps int64
+	if bp, ok := src.(BitrateProvider); ok {
+		bitrateBps = bp.BitrateBps()
+	}
+	if bitrateBps <= 0 {
+		bitrateBps = StreamBitrateFromContext(ctx)
+	}
+	detector := newStreamStallDetector(c.cfg.StallWindow, bitrateBps, raActive && sess != nil, stall)
+	onStall := func(reason string) {
+		c.streamStalls.Add(1)
+		c.log.Warn("rangecache: stream stall detected, engaging failover",
+			"event", "stream_stall_detected",
+			"key", src.Key(),
+			"reason", reason,
+			"stall_window", c.cfg.StallWindow.String(),
+			"bitrate_bps", bitrateBps)
+		if sess != nil && sess.ceiling > sess.activeLimit.Load() {
+			sess.activeLimit.Store(sess.ceiling)
+			sess.mu.Lock()
+			sess.headCond.Broadcast()
+			sess.mu.Unlock()
+		}
+	}
+
+	if raActive {
 		// Wait for min buffer chunks before starting the write loop.
 		// Skip for disk/full mode when the first chunk is already on disk —
 		// GetChunk will serve it immediately without needing the readahead
@@ -750,8 +813,9 @@ func (c *Cache) stream(
 			_, firstChunkOnDisk = c.diskEntries[firstKey]
 			c.mu.Unlock()
 		}
-		if !firstChunkOnDisk {
+		if !firstChunkOnDisk && !stall.Stalled() {
 			c.log.Debug("rangecache: waiting for min buffer", "min", effectiveMinBuffer)
+			detector.BeginWait(c.now(), true)
 			timeout := time.NewTimer(c.minBufTimeout)
 			ticker := time.NewTicker(10 * time.Millisecond)
 			defer ticker.Stop()
@@ -764,9 +828,19 @@ func (c *Cache) stream(
 					timeout.Stop()
 					break minBuf
 				}
+				if triggered, reason := detector.CheckInFlight(c.now()); triggered {
+					onStall(reason)
+					timeout.Stop()
+					break minBuf
+				}
+				if stall.Stalled() {
+					timeout.Stop()
+					break minBuf
+				}
 				select {
 				case <-ctx.Done():
 					timeout.Stop()
+					detector.EndWait()
 					return ctx.Err()
 				case <-timeout.C:
 					c.log.Warn("rangecache: min buffer timeout, proceeding")
@@ -774,6 +848,7 @@ func (c *Cache) stream(
 				case <-ticker.C:
 				}
 			}
+			detector.EndWait()
 		}
 	}
 
@@ -782,19 +857,96 @@ func (c *Cache) stream(
 	flusher, canFlush := w.(http.Flusher)
 	var emitted int64
 	span := rangeEnd - rangeStart + 1
+	fallbackOpener, hasFallback := src.(StallFallbackOpener)
+	fallbackAbstained := false
+	exactPrefix := -1
+	if ep, ok := src.(ExactPrefixProvider); ok {
+		exactPrefix = ep.ExactPrefixChunks()
+	}
+	exactCurrentOffset := func() (int64, bool) {
+		cur := rangeStart + emitted
+		if src.ExactSizes() {
+			return cur, true
+		}
+		if emitted == 0 || rangeStart == 0 {
+			return cur, true
+		}
+		if exactPrefix >= 0 && len(work) > 0 && exactPrefix >= work[0] {
+			return cur, true
+		}
+		return 0, false
+	}
+	// dropN counts bytes a failed verified fallback already delivered that
+	// the chunk loop must skip when it resumes (REVIEW #8907).
+	var dropN int64
+	// streamFallback streams vs and reports whether a failure is resumable:
+	// any failure other than a client write error or the request ending
+	// leaves the response open so the chunk loop can carry on byte-exact.
+	streamFallback := func(vs VerifiedRangeStream) (error, bool) {
+		fw := &fallbackResponseWriter{
+			w:       w,
+			flusher: flusher,
+			flush:   canFlush,
+			onWrite: func(n int) {
+				c.observeDelivered(ctx, rangeStart+emitted, int64(n))
+				if playbackOK && !firstByteRecorded && n > 0 {
+					c.recordPlaybackFirstByte(playback, false)
+					firstByteRecorded = true
+				}
+				emitted += int64(n)
+			},
+		}
+		_, err := vs.StreamTo(ctx, fw)
+		if err != nil {
+			return fmt.Errorf("rangecache: verified stall fallback error: %w", err), fw.clientErr == nil && ctx.Err() == nil
+		}
+		return nil, false
+	}
 
-	for _, wi := range work {
+	// skipDelivered reports (and accounts) a chunk that a failed fallback
+	// already delivered in full, so the resume never refetches it. Only an
+	// exact-size source knows a chunk's decoded length without fetching it;
+	// other sources refetch and drop the delivered prefix below.
+	skipDelivered := func(wi int) bool {
+		if dropN <= 0 || !src.ExactSizes() {
+			return false
+		}
+		n := refs[wi].Size
+		if skip := rangeStart - declStart[wi]; skip > 0 {
+			n -= skip
+		}
+		if isPartial && n > span-emitted {
+			n = span - emitted
+		}
+		if n < 0 || n > dropN {
+			return false
+		}
+		dropN -= n
+		emitted += n
+		return true
+	}
+
+	for workIdx, wi := range work {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		iterStart := c.now()
 		if sess != nil {
 			atomic.StoreInt64(&sess.writePos, int64(wi))
 		}
 		ref := refs[wi]
 
+		// Resuming after a failed fallback: with exact sizes, chunks the
+		// fallback already delivered in full are skipped without a fetch.
+		if skipDelivered(wi) {
+			continue
+		}
+
 		// Try read-ahead buffer first (via session).
 		var data []byte
 		var hit bool
+		var fromDisk bool
+		bufRemaining := 0
 		if raActive && sess != nil {
 			sess.mu.Lock()
 			sess.headCond.Broadcast() // PERF-7: wake readahead goroutines on head advance
@@ -802,6 +954,7 @@ func (c *Cache) stream(
 			if hit {
 				delete(sess.buf, wi)
 			}
+			bufRemaining = len(sess.buf)
 			sess.mu.Unlock()
 			if hit {
 				c.log.Debug("rangecache: readahead hit", "chunk", ref.Index)
@@ -823,9 +976,63 @@ func (c *Cache) stream(
 		if !hit {
 			c.log.Debug("rangecache: readahead miss, demand fetch", "chunk", ref.Index)
 			start := c.now()
+			fetchCtx := WithStallSignal(ctx, stall)
+			detector.BeginWait(start, true)
+			var watchdog *time.Timer
+			if detector != nil && !stall.Stalled() {
+				if rem := detector.TimeUntilStall(start); rem > 0 {
+					watchdog = time.AfterFunc(rem, func() {
+						if triggered, reason := detector.CheckInFlight(c.now()); triggered {
+							onStall(reason)
+						}
+					})
+				}
+			}
+
 			var err error
-			data, err = c.GetChunk(ctx, src, mode, ref)
+			var fallbackStream VerifiedRangeStream
+			if hasFallback && !fallbackAbstained && stall != nil {
+				if curOff, exact := exactCurrentOffset(); exact && curOff <= rangeEnd {
+					data, fromDisk, fallbackStream, err = c.fetchOrOpenFallback(fetchCtx, src, mode, ref, stall, fallbackOpener, curOff, rangeEnd, &fallbackAbstained)
+				} else {
+					data, fromDisk, err = c.getChunkWithOrigin(fetchCtx, src, mode, ref, FetchDemand, false)
+				}
+			} else {
+				data, fromDisk, err = c.getChunkWithOrigin(fetchCtx, src, mode, ref, FetchDemand, false)
+			}
+			if watchdog != nil {
+				watchdog.Stop()
+			}
+			if fallbackStream != nil {
+				detector.EndWait()
+				before := emitted
+				ferr, resumable := streamFallback(fallbackStream)
+				if ferr == nil {
+					return nil
+				}
+				if !resumable || (isPartial && emitted >= span) {
+					return ferr
+				}
+				// The verified copy ran out part-way (e.g. a later block is
+				// unavailable). Resume from the primary path at this chunk,
+				// skipping exactly the bytes the fallback already sent, and
+				// do not reopen the fallback for this stream.
+				c.log.Warn("rangecache: verified stall fallback ended early, resuming primary",
+					"event", "stream_stall_fallback_resume",
+					"key", src.Key(),
+					"fallback_bytes", emitted-before,
+					"err", ferr)
+				dropN = emitted - before
+				emitted = before
+				fallbackAbstained = true
+				if skipDelivered(wi) {
+					// The handoff chunk itself was delivered in full (REVIEW #9033).
+					continue
+				}
+				data, fromDisk, err = c.getChunkWithOrigin(fetchCtx, src, mode, ref, FetchDemand, false)
+			}
 			if err != nil {
+				detector.EndWait()
 				return fmt.Errorf("rangecache: chunk fetch error: %w", err)
 			}
 			if elapsed := c.now().Sub(start); elapsed > 5*time.Second {
@@ -853,7 +1060,20 @@ func (c *Cache) stream(
 			}
 		}
 
+		if dropN > 0 && len(data) > 0 {
+			d := int64(len(data))
+			if d > dropN {
+				d = dropN
+			}
+			data = data[d:]
+			dropN -= d
+			emitted += d
+		}
+
+		var writeDur time.Duration
+		writtenLen := len(data)
 		if len(data) > 0 {
+			writeStart := c.now()
 			n, err := w.Write(data)
 			if n > 0 {
 				c.observeDelivered(ctx, rangeStart+emitted, int64(n))
@@ -872,6 +1092,13 @@ func (c *Cache) stream(
 			if canFlush {
 				flusher.Flush()
 			}
+			writeDur = c.now().Sub(writeStart)
+		}
+
+		iterEnd := c.now()
+		activeDur := iterEnd.Sub(iterStart) - writeDur
+		if triggered, reason := detector.RecordChunk(iterEnd, int64(writtenLen), activeDur, writeDur, hit, fromDisk, bufRemaining, workIdx+1 < len(work)); triggered {
+			onStall(reason)
 		}
 
 		// Keep session alive.
@@ -1012,20 +1239,15 @@ func (c *Cache) YieldForPromotion(ctx context.Context, target string, pending in
 // readahead pool instead of contending on the demand pool (PERF-1). pin
 // (TS-1.4) requests hot-head tier promotion; see GetChunkPinned.
 func (c *Cache) getChunk(ctx context.Context, src ChunkSource, mode Mode, ref ChunkRef, class FetchClass, pin bool) ([]byte, error) {
-	if mode == ModeNone || mode == ModeReadahead {
-		data, err := src.Fetch(ctx, ref, FetchDemand)
-		if err == nil {
-			data = transformChunk(src, ref, data)
-			if err = validateChunk(ctx, src, ref, data); err != nil {
-				return nil, err
-			}
-			observeChunk(src, ref, data)
-		}
-		return data, err
-	}
+	data, _, err := c.getChunkWithOrigin(ctx, src, mode, ref, class, pin)
+	return data, err
+}
 
-	key := c.payloadKey(src, ref)
-
+// readDiskEntry serves ref from the disk cache only. It returns hit=false
+// (and evicts a bad entry) when the chunk is not indexed or its file cannot be
+// read, so the caller can go upstream; it never fetches live. On hit=true the
+// data or a validation error is final.
+func (c *Cache) readDiskEntry(ctx context.Context, src ChunkSource, ref ChunkRef, key string, pin bool) ([]byte, bool, error) {
 	c.mu.Lock()
 	entry, ok := c.diskEntries[key]
 	c.mu.Unlock()
@@ -1061,10 +1283,10 @@ func (c *Cache) getChunk(ctx context.Context, src ChunkSource, mode Mode, ref Ch
 			}
 			data = transformChunk(src, ref, data)
 			if err := validateChunk(ctx, src, ref, data); err != nil {
-				return nil, err
+				return nil, true, err
 			}
 			observeChunk(src, ref, data)
-			return data, nil
+			return data, true, nil
 		}
 		// Read error: evict and fall through to live fetch.
 		c.log.Warn("rangecache: disk entry read error, evicting and re-fetching",
@@ -1092,6 +1314,28 @@ func (c *Cache) getChunk(ctx context.Context, src ChunkSource, mode Mode, ref Ch
 		}
 	}
 
+	return nil, false, nil
+}
+
+func (c *Cache) getChunkWithOrigin(ctx context.Context, src ChunkSource, mode Mode, ref ChunkRef, class FetchClass, pin bool) ([]byte, bool, error) {
+	if mode == ModeNone || mode == ModeReadahead {
+		data, err := src.Fetch(ctx, ref, FetchDemand)
+		if err == nil {
+			data = transformChunk(src, ref, data)
+			if err = validateChunk(ctx, src, ref, data); err != nil {
+				return nil, false, err
+			}
+			observeChunk(src, ref, data)
+		}
+		return data, false, err
+	}
+
+	key := c.payloadKey(src, ref)
+
+	if data, hit, err := c.readDiskEntry(ctx, src, ref, key, pin); hit {
+		return data, err == nil, err
+	}
+
 	c.log.Debug("rangecache: disk miss", "chunk", ref.Index, "key", key[:8], "class", class)
 	c.diskMisses.Add(1)
 	// HR1.3: concurrent callers wanting this exact payload share one upstream
@@ -1099,22 +1343,22 @@ func (c *Cache) getChunk(ctx context.Context, src ChunkSource, mode Mode, ref Ch
 	// followers inherit it identically.
 	data, err, leader := c.fetchCoalesced(ctx, src, ref, key, class)
 	if err != nil {
-		return nil, fmt.Errorf("rangecache: fetch failed: %w", err)
+		return nil, false, fmt.Errorf("rangecache: fetch failed: %w", err)
 	}
 	if !leader {
 		// A follower already holds its own copy of bytes the leader is
 		// persisting; writing again would duplicate the disk work.
 		data = transformChunk(src, ref, data)
 		if err := validateChunk(ctx, src, ref, data); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		observeChunk(src, ref, data)
-		return data, nil
+		return data, false, nil
 	}
 
 	visibleData := transformChunk(src, ref, data)
 	if err := validateChunk(ctx, src, ref, visibleData); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	// Persist only complete fetches: Fetch either returned full data or an
@@ -1148,7 +1392,7 @@ func (c *Cache) getChunk(ctx context.Context, src ChunkSource, mode Mode, ref Ch
 	}
 
 	observeChunk(src, ref, visibleData)
-	return visibleData, nil
+	return visibleData, false, nil
 }
 
 func transformChunk(src ChunkSource, ref ChunkRef, data []byte) []byte {
@@ -1295,6 +1539,7 @@ func (c *Cache) SnapshotMap() map[string]any {
 		"disk_hits":        c.diskHits.Load(),
 		"disk_misses":      c.diskMisses.Load(),
 		"cross_item_hits":  c.crossHits.Load(),
+		"stream_stalls":    c.streamStalls.Load(),
 		"coalesced_joins":  c.coalescedJoins.Load(),
 		"coalesced_aborts": c.coalescedAborts.Load(),
 		"demand_joins":     c.demandJoins.Load(),
@@ -1462,7 +1707,8 @@ func (c *Cache) readaheadGoroutine(
 			continue
 		}
 
-		data, err := c.PrefetchChunk(ctx, src, mode, refs[target])
+		raCtx := WithStallSignal(ctx, sess.stall)
+		data, err := c.PrefetchChunk(raCtx, src, mode, refs[target])
 		if err != nil {
 			consecFails[target]++
 			fails := consecFails[target]

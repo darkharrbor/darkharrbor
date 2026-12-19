@@ -6014,6 +6014,7 @@ func rangecacheConfigFromCfg(cfg *config.Config) rangecache.Config {
 		// until HARRBOR_READAHEAD_SEEK_WIDEN_MS is set) means activeLimit
 		// stays pinned at the ceiling always -- zero behavior change.
 		SeekWidenDuration: time.Duration(cfg.Cache.ReadaheadSeekWidenMS) * time.Millisecond,
+		StallWindow:       time.Duration(cfg.Cache.StallWindowSec) * time.Second,
 	}
 }
 

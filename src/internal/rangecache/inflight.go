@@ -49,6 +49,13 @@ import (
 type inflightFetch struct {
 	done   chan struct{}
 	cancel context.CancelFunc
+	// stall is the shared fetch's own stall signal, attached to the
+	// cache-owned fetch context. Every participant that carries a
+	// StallSignal (the leader's caller or any follower that joins later)
+	// forwards its stall into it, so a playback stream that joins a fetch
+	// led by a signal-less prewarm still makes that outstanding fetch race
+	// its secondary sources.
+	stall *StallSignal
 
 	// waiters and demandJoined are guarded by Cache.inflightMu.
 	waiters      int
@@ -74,6 +81,7 @@ func (c *Cache) fetchCoalesced(ctx context.Context, src ChunkSource, ref ChunkRe
 		}
 		c.inflightMu.Unlock()
 		c.coalescedJoins.Add(1)
+		e.forwardStall(StallSignalFromContext(ctx))
 		data, err := c.awaitInflight(ctx, key, e)
 		if err != nil {
 			return nil, err, false
@@ -86,11 +94,14 @@ func (c *Cache) fetchCoalesced(ctx context.Context, src ChunkSource, ref ChunkRe
 	e := &inflightFetch{
 		done:         make(chan struct{}),
 		cancel:       cancel,
+		stall:        NewStallSignal(),
 		waiters:      1,
 		demandJoined: class == FetchDemand,
 	}
+	fetchCtx = WithStallSignal(fetchCtx, e.stall)
 	c.inflight[key] = e
 	c.inflightMu.Unlock()
+	e.forwardStall(StallSignalFromContext(ctx))
 
 	go func() {
 		data, err := src.Fetch(fetchCtx, ref, class)
@@ -116,6 +127,26 @@ func (c *Cache) fetchCoalesced(ctx context.Context, src ChunkSource, ref ChunkRe
 		return nil, err, false
 	}
 	return data, nil, true
+}
+
+// forwardStall triggers the shared fetch's stall signal when sig fires. The
+// forwarder ends when the shared fetch completes (done always closes), so it
+// never outlives the fetch. A nil sig is a no-op.
+func (e *inflightFetch) forwardStall(sig *StallSignal) {
+	if sig == nil || e.stall == nil {
+		return
+	}
+	if sig.Stalled() {
+		e.stall.Trigger(sig.Reason())
+		return
+	}
+	go func() {
+		select {
+		case <-sig.Done():
+			e.stall.Trigger(sig.Reason())
+		case <-e.done:
+		}
+	}()
 }
 
 // awaitInflight waits for the shared fetch or for this caller's own context

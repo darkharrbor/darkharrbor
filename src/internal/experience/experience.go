@@ -291,6 +291,19 @@ func (s *Service) Workers(src rangecache.ChunkSource, fallback int) int {
 	return s.readahead.Recommend(stats.bitrateBps, stats.perWorkerBps, headroom)
 }
 
+// BitrateBps returns the last measured bitrate in bits/sec for src, or 0 if
+// unknown or disabled.
+func (s *Service) BitrateBps(src rangecache.ChunkSource) int64 {
+	if s == nil || !s.cfg.Enabled || src == nil {
+		return 0
+	}
+	stats, ok := s.statsFor(src.Key())
+	if !ok || stats.bitrateBps <= 0 {
+		return 0
+	}
+	return stats.bitrateBps
+}
+
 // pinnedByteSource adapts src into a bytesource.ByteSource whose every read
 // is pinned into the shared hot-head tier as a side effect, so running
 // mediatruth.Analyze through it warms exactly the bytes mediatruth itself
