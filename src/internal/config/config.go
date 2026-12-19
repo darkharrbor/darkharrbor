@@ -490,6 +490,8 @@ type Config struct {
 		// MediaIndexerIDs pins the music/book fan-out to these IDs; it wins
 		// over MediaTag. TV and movie searches never use either.
 		MediaIndexerIDs []int
+		// SourceDailyLimits specifies search counts per indexer ID; zero means unlimited.
+		SourceDailyLimits string
 	}
 
 	Probe struct {
@@ -1449,6 +1451,7 @@ func applyEnv(cfg *Config) {
 			}
 		}
 	}
+	setString(&cfg.Prowlarr.SourceDailyLimits, "HARRBOR_PROWLARR_SOURCE_DAILY_LIMITS")
 	setString(&cfg.Prowlarr.MediaTag, "HARRBOR_PROWLARR_MEDIA_TAG")
 	if v := strings.TrimSpace(os.Getenv("HARRBOR_PROWLARR_MEDIA_INDEXER_IDS")); v != "" {
 		cfg.Prowlarr.MediaIndexerIDs = cfg.Prowlarr.MediaIndexerIDs[:0]
@@ -1537,6 +1540,9 @@ func (c *Config) AvailabilityTTL() time.Duration {
 }
 
 func (c *Config) Validate() error {
+	if _, err := c.SourceDailyLimits(); err != nil {
+		return err
+	}
 	switch {
 	case c.Server.Address == "":
 		return errors.New("server.address is required")
@@ -1798,4 +1804,22 @@ func parseDotEnvValue(value string) (string, error) {
 		return value[1 : len(value)-1], nil
 	}
 	return value, nil
+}
+
+// SourceDailyLimits parses comma-separated indexerID:dailyLimit pairs.
+func (c *Config) SourceDailyLimits() (map[int]int, error) {
+	limits := make(map[int]int)
+	if strings.TrimSpace(c.Prowlarr.SourceDailyLimits) == "" {
+		return limits, nil
+	}
+	for _, pair := range strings.Split(c.Prowlarr.SourceDailyLimits, ",") {
+		key, value, ok := strings.Cut(strings.TrimSpace(pair), ":")
+		id, idErr := strconv.Atoi(key)
+		limit, limitErr := strconv.Atoi(value)
+		if !ok || idErr != nil || limitErr != nil || id <= 0 || limit < 0 {
+			return nil, fmt.Errorf("invalid HARRBOR_PROWLARR_SOURCE_DAILY_LIMITS: expected indexerID:dailyLimit")
+		}
+		limits[id] = limit
+	}
+	return limits, nil
 }

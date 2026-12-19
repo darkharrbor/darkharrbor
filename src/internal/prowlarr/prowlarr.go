@@ -66,6 +66,9 @@ type Client struct {
 	mu          sync.Mutex
 	idxCache    []indexer
 	idxCachedAt time.Time
+	budget      SourceBudget
+	limits      map[int]int
+	sourceGates sync.Map
 }
 
 type indexer struct {
@@ -127,6 +130,13 @@ func (c *Client) do(ctx context.Context, path string) ([]byte, int, error) {
 // Search fans a query to Prowlarr's aggregated search API and returns releases.
 // A non-2xx is surfaced as an error so the caller can degrade (empty feed).
 func (c *Client) Search(ctx context.Context, p SearchParams) ([]Release, error) {
+	if c.budget != nil {
+		return c.budgetedSearch(ctx, p)
+	}
+	return c.search(ctx, p)
+}
+
+func (c *Client) search(ctx context.Context, p SearchParams) ([]Release, error) {
 	q := url.Values{}
 	q.Set("query", p.Query)
 	if p.Type != "" {

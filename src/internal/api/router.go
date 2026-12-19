@@ -668,6 +668,10 @@ func NewServerWithContext(parent context.Context, cfg *config.Config, log *slog.
 	var prowlarrClient *prowlarr.Client
 	if cfg.SelectionMode() {
 		prowlarrClient = prowlarr.New(cfg.Prowlarr.BaseURL, cfg.Prowlarr.APIKey, cfg.TorBox.UserAgent, 90*time.Second, log)
+		if st != nil {
+			limits, _ := cfg.SourceDailyLimits() // validated at startup
+			prowlarrClient.SetSourceBudget(st, limits)
+		}
 		log.Info("selection mode enabled (cache-aware meta-indexer over Prowlarr)")
 	}
 	srv := &Server{
@@ -946,6 +950,8 @@ func (s *Server) Router() http.Handler {
 	mux.Handle("/api/v1/identity-audit/run", postOnly(http.HandlerFunc(s.handleIdentityAuditRun)))
 	mux.Handle("/api/v1/identity-audit/findings", getOnly(http.HandlerFunc(s.handleIdentityAuditFindings)))
 	mux.Handle("/api/v1/reactive/promote", postOnly(s.qbitProtected(http.HandlerFunc(s.handleReactivePromote))))
+	mux.Handle("/api/v1/music/materialize", postOnly(s.qbitProtected(http.HandlerFunc(s.handleMusicMaterialize))))
+	mux.Handle("/api/v1/music/youtube/search", getOnly(s.qbitProtected(http.HandlerFunc(s.handleMusicYouTubeSearch))))
 
 	// OBS-01: Prometheus metrics plus the per-item error-journal exposure.
 	// Metrics.Enabled gates route registration only (default true); there
