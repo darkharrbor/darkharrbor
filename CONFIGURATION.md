@@ -1746,8 +1746,10 @@ indexers that carry those categories. An existing tag that is already on at
 least one indexer is never changed, so indexers you remove from it stay
 removed; an existing tag on no indexer is seeded like a new one. If a run fails
 after tagging some indexers, a re-run leaves the tag as it is: add the
-remaining indexers it names to the tag in Prowlarr. Set `HARRBOR_PROWLARR_MEDIA_TAG` to
-the same label afterwards.
+remaining indexers it names to the tag in Prowlarr. Unless DarkHarrbor already
+uses that label, the command then saves it as `HARRBOR_PROWLARR_MEDIA_TAG` in the
+managed settings file (`/config/darkharrbor.conf`, which wins over the
+environment); restart DarkHarrbor to use it.
 
 **Topology:** register DarkHarrbor as `Torznab` at `/torznab/torrent-only` and
 `Newznab` at `/torznab/usenet-only` in each arr (not a single combined feed —

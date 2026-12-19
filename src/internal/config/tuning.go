@@ -70,6 +70,7 @@ var tuningKeys = map[string]bool{
 	"HARRBOR_TOPOLOGY_ACHIEVED_STALENESS_HOURS": true,
 	"HARRBOR_MEDIAFLOW_PUBLIC_IP":               true,
 	"HARRBOR_MEDIAFLOW_BASE_URL":                true,
+	"HARRBOR_PROWLARR_MEDIA_TAG":                true,
 }
 
 var providerTuningSuffixes = []string{
@@ -246,6 +247,8 @@ func ValidateTuning(values map[string]string) error {
 			if _, err := url.Parse(value); err != nil {
 				return fmt.Errorf("%s must be a valid absolute URL", key)
 			}
+		case "HARRBOR_PROWLARR_MEDIA_TAG":
+			// A Prowlarr tag label; the empty and multi-line checks above apply.
 		case "HARRBOR_STREMIO_EDGE_MODE":
 			if !ValidStremioEdgeMode(value) {
 				return fmt.Errorf("%s must be one of internal|lan|tailscale|custom|funnel", key)
@@ -416,6 +419,10 @@ func applyTuning(cfg *Config, values map[string]string) {
 	}
 	if value := values["HARRBOR_MEDIAFLOW_BASE_URL"]; value != "" {
 		cfg.MediaFlow.BaseURL = value
+	}
+	if value := values["HARRBOR_PROWLARR_MEDIA_TAG"]; value != "" {
+		// Saved by `darkharrbor prowlarr-media-tag` (NEXT #9101).
+		cfg.Prowlarr.MediaTag = value
 	}
 	if value := values["HARRBOR_BACKUP_ENABLED"]; value != "" {
 		cfg.Backup.Enabled, _ = strconv.ParseBool(value)
