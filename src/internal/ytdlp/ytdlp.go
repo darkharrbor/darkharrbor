@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 var (
@@ -35,10 +36,27 @@ type Client struct {
 	now               func() time.Time
 	wait              func(context.Context, time.Duration) error
 	run               func(context.Context, string, []string) ([]byte, bool, error)
+	tag               func(context.Context, string, string, Tags) error
+}
+
+// Tags is the catalog identity written over the video's embedded metadata.
+// YouTube titles and channels rarely equal the catalog artist and title.
+type Tags struct {
+	Artist, Album, Title string
+}
+
+func (t Tags) valid() bool {
+	ok := func(v string, required bool) bool {
+		if strings.TrimSpace(v) == "" {
+			return !required && v == ""
+		}
+		return len(v) <= 512 && !strings.ContainsFunc(v, unicode.IsControl)
+	}
+	return ok(t.Artist, true) && ok(t.Title, true) && ok(t.Album, false)
 }
 
 func New() *Client {
-	return &Client{gate: make(chan struct{}, 1), now: time.Now, wait: wait, run: run}
+	return &Client{gate: make(chan struct{}, 1), now: time.Now, wait: wait, run: run, tag: tag}
 }
 
 func wait(ctx context.Context, d time.Duration) error {
@@ -122,13 +140,17 @@ func (c *Client) Search(ctx context.Context, query string) ([]Candidate, error) 
 	return result, nil
 }
 
-// Download extracts a single validated YouTube video as tagged audio into an
-// existing private staging directory. The caller verifies its identity and
-// publishes real bytes using the materialization path.
-func (c *Client) Download(ctx context.Context, source, stagingDir string) error {
+// Download extracts a single validated YouTube video as audio into an
+// existing private staging directory and tags it with the catalog identity.
+// The caller verifies its identity and publishes real bytes using the
+// materialization path.
+func (c *Client) Download(ctx context.Context, source, stagingDir string, tags Tags) error {
 	id, err := youtubeID(source)
 	if err != nil {
 		return err
+	}
+	if !tags.valid() {
+		return errors.New("invalid YouTube catalog tags")
 	}
 	if !filepath.IsAbs(stagingDir) {
 		return errors.New("YouTube staging path must be absolute")
@@ -145,9 +167,33 @@ func (c *Client) Download(ctx context.Context, source, stagingDir string) error 
 	if err != nil {
 		return err
 	}
-	file, err := os.Lstat(filepath.Join(stagingDir, id+".mp3"))
+	audio := filepath.Join(stagingDir, id+".mp3")
+	file, err := os.Lstat(audio)
 	if err != nil || !file.Mode().IsRegular() || file.Size() == 0 {
 		return errors.New("YouTube download did not produce audio")
+	}
+	tagged := audio + ".tagging"
+	if err = c.tag(ctx, audio, tagged, tags); err != nil {
+		_ = os.Remove(tagged)
+		return err
+	}
+	if err = os.Rename(tagged, audio); err != nil {
+		_ = os.Remove(tagged)
+		return err
+	}
+	return nil
+}
+
+// tag rewrites the artist, album and title tags without re-encoding.
+func tag(ctx context.Context, src, dst string, tags Tags) error {
+	args := []string{"-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i", src, "-map", "0", "-c", "copy",
+		"-metadata", "artist=" + tags.Artist, "-metadata", "title=" + tags.Title}
+	if tags.Album != "" {
+		args = append(args, "-metadata", "album="+tags.Album)
+	}
+	args = append(args, "-id3v2_version", "3", "-f", "mp3", dst)
+	if err := exec.CommandContext(ctx, "ffmpeg", args...).Run(); err != nil {
+		return fmt.Errorf("tag YouTube audio: %w", err)
 	}
 	return nil
 }

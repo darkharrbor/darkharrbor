@@ -2,10 +2,13 @@ package ytdlp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -22,7 +25,14 @@ func TestUnsignedDownloadArgumentsAndPacing(t *testing.T) {
 		}
 		return ctx.Err()
 	}
-	var calls int
+	var calls, tagged int
+	client.tag = func(_ context.Context, src, dst string, tags Tags) error {
+		tagged++
+		if tags != song || filepath.Base(src) != "abcdefghijk.mp3" {
+			t.Fatalf("tag src=%s tags=%+v", src, tags)
+		}
+		return os.WriteFile(dst, []byte("tagged"), 0600)
+	}
 	client.run = func(_ context.Context, dir string, args []string) ([]byte, bool, error) {
 		calls++
 		for _, want := range []string{"--ignore-config", "--no-plugin-dirs", "--no-cookies", "--no-cookies-from-browser", "--js-runtimes", "node", "--sleep-requests", "--no-playlist", "--extract-audio", "--embed-metadata"} {
@@ -36,11 +46,11 @@ func TestUnsignedDownloadArgumentsAndPacing(t *testing.T) {
 		return nil, false, os.WriteFile(filepath.Join(dir, "abcdefghijk.mp3"), []byte("audio"), 0600)
 	}
 	for i := 0; i < 3; i++ {
-		if err := client.Download(t.Context(), "https://music.youtube.com/watch?v=abcdefghijk&list=playlist", privateDir(t)); err != nil {
+		if err := client.Download(t.Context(), "https://music.youtube.com/watch?v=abcdefghijk&list=playlist", privateDir(t), song); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if calls != 3 || !slices.Equal(waits, []time.Duration{spacing, spacing}) {
+	if calls != 3 || tagged != 3 || !slices.Equal(waits, []time.Duration{spacing, spacing}) {
 		t.Fatalf("calls=%d waits=%v", calls, waits)
 	}
 }
@@ -59,7 +69,7 @@ func TestRateLimitPausesAllRequestsForHour(t *testing.T) {
 		t.Fatalf("first request = %v", err)
 	}
 	now = now.Add(time.Hour - time.Second)
-	if err := client.Download(t.Context(), "abcdefghijk", privateDir(t)); !errors.Is(err, ErrPaused) {
+	if err := client.Download(t.Context(), "abcdefghijk", privateDir(t), song); !errors.Is(err, ErrPaused) {
 		t.Fatalf("download during pause = %v", err)
 	}
 	if calls != 1 {
@@ -93,14 +103,14 @@ func TestRejectNonVideoAndEmptyDownload(t *testing.T) {
 	calls := 0
 	client.run = func(context.Context, string, []string) ([]byte, bool, error) { calls++; return nil, false, nil }
 	for _, source := range []string{"https://127.0.0.1/watch?v=abcdefghijk", "https://youtube.com.evil.test/watch?v=abcdefghijk", "https://youtube.com/playlist?list=abcdefghijk", "https://user@youtube.com/watch?v=abcdefghijk", "--exec=evil"} {
-		if err := client.Download(t.Context(), source, privateDir(t)); err == nil {
+		if err := client.Download(t.Context(), source, privateDir(t), song); err == nil {
 			t.Fatalf("accepted %s", source)
 		}
 	}
 	if calls != 0 {
 		t.Fatalf("invalid sources made %d calls", calls)
 	}
-	if err := client.Download(t.Context(), "abcdefghijk", privateDir(t)); err == nil {
+	if err := client.Download(t.Context(), "abcdefghijk", privateDir(t), song); err == nil {
 		t.Fatal("empty download accepted")
 	}
 }
@@ -152,5 +162,74 @@ func TestSearchTitleDoesNotTripRateLimit(t *testing.T) {
 	_, limited, err := run(t.Context(), bin, nil)
 	if limited || err != nil {
 		t.Fatalf("title tripped circuit: limited=%v err=%v", limited, err)
+	}
+}
+
+var song = Tags{Artist: "Artist", Album: "Album", Title: "Song"}
+
+func TestDownloadRejectsInvalidTags(t *testing.T) {
+	client := New()
+	calls := 0
+	client.run = func(context.Context, string, []string) ([]byte, bool, error) { calls++; return nil, false, nil }
+	for _, tags := range []Tags{{Title: "Song"}, {Artist: "Artist"}, {Artist: " ", Title: "Song"}, {Artist: "Artist", Title: "Song\nartist=x"}, {Artist: "Artist", Title: "Song", Album: " "}, {Artist: strings.Repeat("a", 513), Title: "Song"}} {
+		if err := client.Download(t.Context(), "abcdefghijk", privateDir(t), tags); err == nil {
+			t.Fatalf("accepted tags %+v", tags)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("invalid tags made %d calls", calls)
+	}
+}
+
+func TestDownloadTagFailureLeavesNoTempFile(t *testing.T) {
+	client := New()
+	client.wait = func(context.Context, time.Duration) error { return nil }
+	client.run = func(_ context.Context, dir string, _ []string) ([]byte, bool, error) {
+		return nil, false, os.WriteFile(filepath.Join(dir, "abcdefghijk.mp3"), []byte("audio"), 0600)
+	}
+	client.tag = func(_ context.Context, _, dst string, _ Tags) error {
+		_ = os.WriteFile(dst, []byte("partial"), 0600)
+		return errors.New("ffmpeg failed")
+	}
+	dir := privateDir(t)
+	if err := client.Download(t.Context(), "abcdefghijk", dir, song); err == nil {
+		t.Fatal("tag failure accepted")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "abcdefghijk.mp3.tagging")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("temp file left: %v", err)
+	}
+}
+
+// TestTagWritesCatalogIdentity runs the real ffmpeg tagger over yt-dlp style
+// metadata and checks the tags ffprobe reads back, as ProbeAudio does.
+func TestTagWritesCatalogIdentity(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe not installed")
+	}
+	dir := privateDir(t)
+	src := filepath.Join(dir, "abcdefghijk.mp3")
+	if out, err := exec.Command("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-metadata", "artist=Some Channel", "-metadata", "title=Artist - Song (Official Video)", "-f", "mp3", src).CombinedOutput(); err != nil {
+		t.Skipf("ffmpeg cannot encode mp3: %v %s", err, out)
+	}
+	if err := tag(t.Context(), src, src+".tagging", Tags{Artist: "Ärtist: -x", Album: "Album", Title: "Song = 1"}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "format_tags", "-of", "json", src+".tagging").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var probe struct {
+		Format struct {
+			Tags map[string]string `json:"tags"`
+		} `json:"format"`
+	}
+	if err := json.Unmarshal(out, &probe); err != nil {
+		t.Fatal(err)
+	}
+	if got := probe.Format.Tags; got["artist"] != "Ärtist: -x" || got["title"] != "Song = 1" || got["album"] != "Album" {
+		t.Fatalf("tags = %v", got)
 	}
 }
