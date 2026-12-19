@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/darkharrbor/darkharrbor/internal/topology"
 )
@@ -27,6 +28,8 @@ var tuningKeys = map[string]bool{
 	"HARRBOR_STREAM_CACHE_MODE":                 true,
 	"HARRBOR_DISK_CACHE_SIZE_MB":                true,
 	"HARRBOR_DISK_CACHE_TTL_MIN":                true,
+	"HARRBOR_NNTP_DISK_READAHEAD_MB":            true,
+	"HARRBOR_NNTP_DISK_READAHEAD_TTL_MIN":       true,
 	"HARRBOR_FULL_EVICT_MODE":                   true,
 	"HARRBOR_FULL_EVICT_TTL_MIN":                true,
 	"HARRBOR_READAHEAD_MAX_SEGMENTS":            true,
@@ -37,6 +40,8 @@ var tuningKeys = map[string]bool{
 	"HARRBOR_STREAM_STALL_WINDOW_SEC":           true,
 	"HARRBOR_READAHEAD_SEEK_WIDEN_MS":           true,
 	"HARRBOR_NNTP_CONNECTIONS":                  true,
+	"HARRBOR_NNTP_ACCOUNT_CONNECTIONS":          true,
+	"HARRBOR_NNTP_SAB_RESERVED_CONNECTIONS":     true,
 	"HARRBOR_NNTP_STRIPE":                       true,
 	"HARRBOR_NNTP_CROSSLANE_SPLICE":             true,
 	"HARRBOR_NNTP_PREWARM_BYTES":                true,
@@ -265,6 +270,14 @@ func ValidateTuning(values map[string]string) error {
 			if !validCacheMode(value) {
 				return fmt.Errorf("%s must be one of none|readahead|disk|full", key)
 			}
+		case "HARRBOR_NNTP_DISK_READAHEAD_MB":
+			if n, err := strconv.Atoi(value); err != nil || n < 0 || int64(n) > math.MaxInt64/(1024*1024) {
+				return fmt.Errorf("%s must be a nonnegative number of MiB within integer bounds", key)
+			}
+		case "HARRBOR_NNTP_DISK_READAHEAD_TTL_MIN":
+			if n, err := strconv.Atoi(value); err != nil || n < 1 || int64(n) > math.MaxInt64/int64(time.Minute) {
+				return fmt.Errorf("%s must be a positive number of minutes within duration bounds", key)
+			}
 		case "HARRBOR_FULL_EVICT_MODE":
 			if value != "ttl" && value != "manual" && value != "never" {
 				return fmt.Errorf("%s must be one of ttl|manual|never", key)
@@ -361,6 +374,9 @@ func ValidateTuning(values map[string]string) error {
 				continue
 			}
 			minimum := int64(1)
+			if key == "HARRBOR_NNTP_ACCOUNT_CONNECTIONS" || key == "HARRBOR_NNTP_SAB_RESERVED_CONNECTIONS" {
+				minimum = 0
+			}
 			if strings.HasSuffix(key, "READAHEAD_CONNECTIONS") {
 				minimum = 2
 			}
@@ -447,6 +463,12 @@ func applyTuning(cfg *Config, values map[string]string) {
 	}
 	if value, ok := tuningInt(values, "HARRBOR_DISK_CACHE_SIZE_MB"); ok {
 		cfg.Cache.DiskCacheSizeMB = int64(value)
+	}
+	if value, ok := tuningInt(values, "HARRBOR_NNTP_DISK_READAHEAD_MB"); ok {
+		cfg.Cache.DiskReadaheadMB = value
+	}
+	if value, ok := tuningInt(values, "HARRBOR_NNTP_DISK_READAHEAD_TTL_MIN"); ok {
+		cfg.Cache.DiskReadaheadTTLMin = value
 	}
 	if value, ok := tuningInt(values, "HARRBOR_DISK_CACHE_TTL_MIN"); ok {
 		cfg.Cache.DiskCacheTTLMin = value

@@ -83,6 +83,9 @@ type CacheConnectionOverrides struct {
 	TotalExplicit     bool
 	DemandExplicit    bool
 	ReadaheadExplicit bool
+	// StrictBudget prevents a zero-sized pool from falling back to the default
+	// eight physical connections when an account budget is enabled.
+	StrictBudget bool
 }
 
 // SegmentOffsetStore is the subset of store.Store used for decoded-size tracking.
@@ -415,6 +418,9 @@ func NormalizeCacheConnections(cfg CacheConfig, providerConnections int, overrid
 	}
 
 	readaheadEnabled := cfg.ReadaheadEnabled
+	if overrides.StrictBudget && cfg.Mode == CacheModeFull {
+		readaheadEnabled = true
+	}
 	demand := cfg.DemandConnections
 	readahead := cfg.ReadaheadConnections
 
@@ -499,6 +505,17 @@ func NormalizeCacheConnections(cfg CacheConfig, providerConnections int, overrid
 		demand = 0
 	}
 
+	if overrides.StrictBudget {
+		// Account budgeting guarantees at least two connections here.
+		// Both active pools need a positive size; NewPool treats zero as
+		// the default pool size instead of a disabled pool.
+		demand = max(demand, 1)
+		if readaheadEnabled {
+			demand = min(demand, total-1)
+			readahead = min(max(readahead, 1), total-demand)
+		}
+		cfg.ReadaheadEnabled = readaheadEnabled
+	}
 	cfg.TotalConnections = total
 	cfg.DemandConnections = demand
 	cfg.ReadaheadConnections = readahead
@@ -558,8 +575,28 @@ type nntpChunkSource struct {
 
 func (s *nntpChunkSource) Key() string      { return s.fileKey }
 func (s *nntpChunkSource) ExactSizes() bool { return false }
+
+// DiskReadaheadEnabled identifies playback sources that can fill the disk cache ahead.
+func (s *nntpChunkSource) DiskReadaheadEnabled() bool {
+	return s.op != "prewarm" && s.sc != nil && s.sc.raPool != nil
+}
 func (s *nntpChunkSource) PayloadKey(ref rangecache.ChunkRef) string {
 	return "nntp|" + ref.Key
+}
+
+// MaxWorkers limits a file's prefetch goroutines to its provider pool and the
+// configured per-file connection limit.
+func (s *nntpChunkSource) MaxWorkers() int { return s.sc.maxReadaheadWorkers() }
+
+func (sc *SegmentCache) maxReadaheadWorkers() int {
+	if sc == nil || sc.raPool == nil {
+		return 1
+	}
+	workers := sc.raPool.MaxConns()
+	if limit := sc.cfg.MaxDemandConnsPerFile; limit > 0 {
+		workers = min(workers, limit)
+	}
+	return max(workers, 1)
 }
 
 // SteadyWorkers implements rangecache.SteadyWorkerRecommender (NS-5.5).
@@ -1030,6 +1067,10 @@ type rarSegMeta struct {
 
 func (s *rarSegSource) Key() string      { return s.fileKey }
 func (s *rarSegSource) ExactSizes() bool { return false }
+func (s *rarSegSource) DiskReadaheadEnabled() bool {
+	return s.op != "prewarm" && s.sc != nil && s.sc.raPool != nil
+}
+func (s *rarSegSource) MaxWorkers() int { return s.sc.maxReadaheadWorkers() }
 func (s *rarSegSource) BitrateBps() int64 {
 	return s.sc.bitrateBps(s)
 }

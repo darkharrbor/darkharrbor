@@ -23,8 +23,11 @@ type Config struct {
 	TLS         bool
 	Username    string
 	Password    string
-	Connections int  // HARRBOR_NNTP_CONNECTIONS, default 8
-	SkipCRC     bool `json:"-"` // HARRBOR_NNTP_VERIFY_CRC=false
+	Connections int // HARRBOR_NNTP_CONNECTIONS, default 8
+	// DirectConnections overrides the standalone probe/audit pool size when
+	// an account budget is divided across the direct and segment cache pools.
+	DirectConnections int
+	SkipCRC           bool `json:"-"` // HARRBOR_NNTP_VERIFY_CRC=false
 	// NegCacheTTLMin is how many minutes a definitive missing-article
 	// (430/423) answer from this provider is remembered, so a repeat
 	// demand for a known-dead segment short-circuits instead of spending
@@ -227,13 +230,17 @@ func New(cfg Config, log *slog.Logger) *NNTPProvider {
 		cfg.Port = 563
 	}
 	pipelineState := &pipelineState{}
+	directConnections := cfg.Connections
+	if cfg.DirectConnections > 0 {
+		directConnections = cfg.DirectConnections
+	}
 	pool := NewPool(PoolConfig{
 		Host:          cfg.Host,
 		Port:          cfg.Port,
 		TLS:           cfg.TLS,
 		Username:      cfg.Username,
 		Password:      cfg.Password,
-		MaxConns:      cfg.Connections,
+		MaxConns:      directConnections,
 		DialTimeout:   30 * time.Second,
 		IdleTimeout:   5 * time.Minute,
 		PipelineDepth: cfg.PipelineDepth,

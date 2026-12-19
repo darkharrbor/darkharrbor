@@ -423,3 +423,64 @@ func TestRARLayoutCacheReusesOffsetsMetaAndRefs(t *testing.T) {
 		t.Fatal("expired layout was not rebuilt")
 	}
 }
+
+func TestAccountBudgetAcrossPhysicalPools(t *testing.T) {
+	for _, tc := range []struct {
+		name                              string
+		cfg                               CacheConfig
+		budget                            int
+		demandExplicit, readaheadExplicit bool
+	}{
+		{"shared account", CacheConfig{Mode: CacheModeDisk, ReadaheadEnabled: true}, 70, false, false},
+		{"oversized demand", CacheConfig{Mode: CacheModeDisk, ReadaheadEnabled: true, DemandConnections: 95}, 70, true, false},
+		{"oversized readahead", CacheConfig{Mode: CacheModeDisk, ReadaheadEnabled: true, ReadaheadConnections: 95}, 70, false, true},
+		{"full mode", CacheConfig{Mode: CacheModeFull}, 3, false, false},
+		{"disabled readahead", CacheConfig{Mode: CacheModeDisk}, 3, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ncfg := Config{Connections: tc.budget - 1, DirectConnections: 1}
+			provider := New(ncfg, testLogger())
+			defer provider.Close()
+			cfg := NormalizeCacheConnections(tc.cfg, ncfg.Connections, CacheConnectionOverrides{
+				StrictBudget:      true,
+				DemandExplicit:    tc.demandExplicit,
+				ReadaheadExplicit: tc.readaheadExplicit,
+			}, testLogger())
+			sc := NewSegmentCache(cfg, ncfg, nil, testLogger())
+			defer sc.Close()
+			count := provider.pool.MaxConns() + sc.demandPool.MaxConns()
+			if sc.raPool != nil {
+				count += sc.raPool.MaxConns()
+			}
+			if count > tc.budget || (cfg.ReadaheadEnabled && sc.raPool == nil) {
+				t.Fatalf("physical pool sum = %d, budget = %d, cfg = %+v", count, tc.budget, cfg)
+			}
+		})
+	}
+}
+
+func TestDiskReadaheadPlaybackSourceLimits(t *testing.T) {
+	cache := &SegmentCache{
+		cfg:    CacheConfig{MaxDemandConnsPerFile: 4},
+		raPool: &Pool{cfg: PoolConfig{MaxConns: 8}},
+	}
+	for _, src := range []interface {
+		DiskReadaheadEnabled() bool
+		MaxWorkers() int
+	}{&nntpChunkSource{sc: cache}, &rarSegSource{sc: cache}} {
+		if !src.DiskReadaheadEnabled() || src.MaxWorkers() != 4 {
+			t.Fatalf("source %T: deep=%v, workers=%d", src, src.DiskReadaheadEnabled(), src.MaxWorkers())
+		}
+	}
+	cache.cfg.MaxDemandConnsPerFile = 12
+	if got := (&nntpChunkSource{sc: cache}).MaxWorkers(); got != 8 {
+		t.Fatalf("workers=%d, want provider pool ceiling 8", got)
+	}
+	if (&nntpChunkSource{sc: cache, op: "prewarm"}).DiskReadaheadEnabled() || (&rarSegSource{sc: cache, op: "prewarm"}).DiskReadaheadEnabled() {
+		t.Fatal("prewarm enabled playback deep read-ahead")
+	}
+	cache.raPool = nil
+	if (&nntpChunkSource{sc: cache}).DiskReadaheadEnabled() {
+		t.Fatal("deep read-ahead enabled without prefetch connections")
+	}
+}

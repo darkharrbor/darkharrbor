@@ -197,6 +197,8 @@ type SteadyWorkerRecommender interface {
 // Config holds shared rangecache knobs. Connection counts are NOT here —
 // Numeric defaults match the former nntp.CacheConfig defaults exactly.
 type Config struct {
+	DiskReadaheadMB      int
+	DiskReadaheadTTLMin  int
 	ReadaheadEnabled     bool
 	ReadaheadMaxSegments int
 	// ReadaheadMaxBytes caps one session's prefetch window in declared bytes
@@ -240,15 +242,18 @@ type Config struct {
 // probe-then-seek pattern doesn't discard prefetched chunks. Carried
 // unchanged from the former SegmentCache.
 type readaheadSession struct {
-	cancel   context.CancelFunc
-	buf      map[int][]byte
-	claimed  map[int]bool // chunks currently being fetched; prevents duplicate parallel fetches
-	mu       sync.Mutex
-	writePos int64      // atomic; set by each Stream write loop
-	headCond *sync.Cond // PERF-7: signaled on head advance; readahead goroutines wait instead of polling
-	lastUsed time.Time
-	refs     []ChunkRef
-	work     []int
+	diskKeys       []string
+	diskOffsets    []int64
+	activeRequests int
+	cancel         context.CancelFunc
+	buf            map[int][]byte
+	claimed        map[int]bool // chunks currently being fetched; prevents duplicate parallel fetches
+	mu             sync.Mutex
+	writePos       int64      // atomic; set by each Stream write loop
+	headCond       *sync.Cond // PERF-7: signaled on head advance; readahead goroutines wait instead of polling
+	lastUsed       time.Time
+	refs           []ChunkRef
+	work           []int
 
 	// NS-5.5 adaptive-readahead-width fields. ceiling is the fixed number of
 	// goroutines spawned for this session (unchanged sizing rule: cfg.ReadaheadWorkers
@@ -279,13 +284,14 @@ type readaheadSession struct {
 // that wrote the entry so the TTL sweeper applies the matching policy
 // (disk-mode TTL vs full-mode evict policy) under the single shared budget.
 type diskEntry struct {
-	key        string
-	path       string
-	sizeB      int64
-	lastUsed   time.Time
-	mode       Mode
-	contentSHA string
-	sourceKey  string
+	deepReadAhead bool
+	key           string
+	path          string
+	sizeB         int64
+	lastUsed      time.Time
+	mode          Mode
+	contentSHA    string
+	sourceKey     string
 	// pinned marks a TS-1.4 hot-head tier entry: exempt from evictLRU and
 	// sweepOnce, bounded instead by pinnedEvictLocked/Config.PinnedBudgetMB.
 	pinned bool
@@ -294,11 +300,12 @@ type diskEntry struct {
 // Cache is the shared byte-range cache. One instance serves both the NNTP
 // path and the /stream byte-proxy path; per-stream Mode is passed to Stream.
 type Cache struct {
-	cfg         Config
-	log         *slog.Logger
-	mu          sync.Mutex
-	diskEntries map[string]diskEntry
-	diskSizeB   int64
+	deepSessions map[*readaheadSession]map[string]int // guarded by c.mu
+	cfg          Config
+	log          *slog.Logger
+	mu           sync.Mutex
+	diskEntries  map[string]diskEntry
+	diskSizeB    int64
 	// pinnedSizeB (TS-1.4) tracks bytes held in the separate pinned tier —
 	// a subset of diskEntries/diskSizeB, guarded by the same c.mu — so
 	// pinnedEvictLocked can bound it independently of the main disk budget.
@@ -347,6 +354,9 @@ type Cache struct {
 // New creates the shared Cache. Numeric/string defaults are applied here
 // (carried verbatim from NewSegmentCache); booleans are caller-set.
 func New(cfg Config, log *slog.Logger, coverage ...*playbackcoverage.Tracker) *Cache {
+	if cfg.DiskReadaheadTTLMin <= 0 {
+		cfg.DiskReadaheadTTLMin = 240
+	}
 	if cfg.ReadaheadMaxSegments == 0 {
 		cfg.ReadaheadMaxSegments = 16
 	}
@@ -378,6 +388,7 @@ func New(cfg Config, log *slog.Logger, coverage ...*playbackcoverage.Tracker) *C
 
 	sweeperCtx, sweeperCancel := context.WithCancel(context.Background())
 	c := &Cache{
+		deepSessions:  make(map[*readaheadSession]map[string]int),
 		cfg:           cfg,
 		log:           log,
 		diskEntries:   make(map[string]diskEntry),
@@ -436,6 +447,13 @@ func New(cfg Config, log *slog.Logger, coverage ...*playbackcoverage.Tracker) *C
 				// contentSHA left empty: verified on first read, re-fetched if corrupt
 				pinned: pinned,
 			}
+			if info, err := os.Stat(deepMarkerPath(filepath.Join(cfg.DiskCachePath, key))); err == nil {
+				entry := c.diskEntries[key]
+				entry.deepReadAhead = true
+				entry.lastUsed = info.ModTime()
+				entry.mode = ModeDisk
+				c.diskEntries[key] = entry
+			}
 			c.diskSizeB += info.Size()
 			if pinned {
 				c.pinnedSizeB += info.Size()
@@ -477,6 +495,7 @@ func (c *Cache) Close() {
 	c.sessionMu.Lock()
 	for _, sess := range c.sessions {
 		sess.cancel()
+		c.releaseDiskSession(sess)
 	}
 	c.sessions = make(map[string]*readaheadSession)
 	c.sessionMu.Unlock()
@@ -683,6 +702,9 @@ func (c *Cache) stream(
 			sess.headCond = sync.NewCond(&sess.mu)
 			atomic.StoreInt64(&sess.writePos, int64(work[0]))
 			c.sessions[sessKey] = sess
+			if c.deepEnabled(src, mode) {
+				c.initDiskSession(sess, src, refs)
+			}
 			// Spawn N parallel readahead goroutines — one per readahead connection.
 			// A single goroutine does sequential 230ms NNTP fetches and can never
 			// outpace the write loop. N goroutines each claim a different target
@@ -767,7 +789,9 @@ func (c *Cache) stream(
 						delete(sess.buf, k)
 					}
 				}
-				clear(sess.claimed) // release stale claims so goroutines pick up new targets
+				if sess.diskKeys == nil {
+					clear(sess.claimed)
+				}
 				// NS-5.5: widen to the session's ceiling for a bounded window so the
 				// extra (already-spawned, currently gated-out) readahead goroutines
 				// help refill the window faster right after a seek, then decay back
@@ -786,7 +810,16 @@ func (c *Cache) stream(
 			sess.mu.Unlock()
 			c.log.Debug("rangecache: reusing readahead session", "key", sessKey[:8], "ns", src.Key())
 		}
+		sess.mu.Lock()
+		sess.activeRequests++
+		sess.mu.Unlock()
 		c.sessionMu.Unlock()
+		defer func() {
+			sess.mu.Lock()
+			sess.activeRequests--
+			sess.lastUsed = c.now()
+			sess.mu.Unlock()
+		}()
 	}
 
 	var stall *StallSignal
@@ -843,6 +876,11 @@ func (c *Cache) stream(
 			c.mu.Unlock()
 		}
 		if !firstChunkOnDisk && !stall.Stalled() {
+			if sess.diskKeys != nil {
+				// A short tail or small disk budget may contain fewer chunks
+				// than the configured startup buffer.
+				effectiveMinBuffer = min(effectiveMinBuffer, max(0, c.diskWindowEnd(sess, work[0])-work[0]-1))
+			}
 			c.log.Debug("rangecache: waiting for min buffer", "min", effectiveMinBuffer)
 			detector.BeginWait(c.now(), true)
 			timeout := time.NewTimer(c.minBufTimeout)
@@ -852,6 +890,9 @@ func (c *Cache) stream(
 			for {
 				sess.mu.Lock()
 				count := len(sess.buf)
+				if sess.diskKeys != nil {
+					count = c.diskBufferCount(sess, work[0], effectiveMinBuffer)
+				}
 				sess.mu.Unlock()
 				if count >= effectiveMinBuffer || count >= len(work) {
 					timeout.Stop()
@@ -984,6 +1025,9 @@ func (c *Cache) stream(
 				delete(sess.buf, wi)
 			}
 			bufRemaining = len(sess.buf)
+			if sess.diskKeys != nil {
+				bufRemaining = c.diskBufferCount(sess, wi, effectiveMinBuffer)
+			}
 			sess.mu.Unlock()
 			if hit {
 				c.log.Debug("rangecache: readahead hit", "chunk", ref.Index)
@@ -1248,6 +1292,7 @@ func (c *Cache) YieldForPromotion(ctx context.Context, target string, pending in
 		if oldest.pinned {
 			_ = os.Remove(pinnedMarkerPath(oldest.path))
 		}
+		_ = os.Remove(deepMarkerPath(oldest.path))
 		delete(c.diskEntries, oldestKey)
 		c.diskSizeB -= oldest.sizeB
 		if oldest.pinned {
@@ -1322,7 +1367,7 @@ func (c *Cache) readDiskEntry(ctx context.Context, src ChunkSource, ref ChunkRef
 			"key", key[:8], "read_err", err)
 		c.mu.Lock()
 		wasPinned := false
-		if e, still := c.diskEntries[key]; still {
+		if e, still := c.diskEntries[key]; still && e == entry {
 			delete(c.diskEntries, key)
 			c.diskSizeB -= e.sizeB
 			if c.diskSizeB < 0 {
@@ -1335,12 +1380,13 @@ func (c *Cache) readDiskEntry(ctx context.Context, src ChunkSource, ref ChunkRef
 					c.pinnedSizeB = 0
 				}
 			}
+			_ = os.Remove(entry.path)
+			_ = os.Remove(deepMarkerPath(entry.path))
+			if wasPinned {
+				_ = os.Remove(pinnedMarkerPath(entry.path))
+			}
 		}
 		c.mu.Unlock()
-		_ = os.Remove(entry.path)
-		if wasPinned {
-			_ = os.Remove(pinnedMarkerPath(entry.path))
-		}
 	}
 
 	return nil, false, nil
@@ -1393,19 +1439,32 @@ func (c *Cache) getChunkWithOrigin(ctx context.Context, src ChunkSource, mode Mo
 	// Persist only complete fetches: Fetch either returned full data or an
 	// error above — a failed/partial fetch is never written to disk.
 	path := filepath.Join(c.cfg.DiskCachePath, key)
-	if werr := atomicWriteFile(path, data, 0o644); werr != nil {
+	c.mu.Lock()
+	if entry, exists := c.diskEntries[key]; exists {
+		// Another leader may have persisted the payload between the disk
+		// lookup and this fetch. Reuse its entry and avoid double accounting.
+		entry.lastUsed = c.now()
+		if c.deepEnabled(src, mode) || c.deepActiveLocked(key) {
+			c.markDeepLocked(&entry)
+		}
+		c.promoteAndStoreLocked(key, entry, pin)
+	} else if werr := atomicWriteFile(path, data, 0o644); werr != nil {
 		c.log.Warn("rangecache: disk write error", "key", key[:8], "err", werr)
 	} else {
-		c.mu.Lock()
 		c.diskEntries[key] = diskEntry{
-			key:        key,
-			path:       path,
-			sizeB:      int64(len(data)),
-			lastUsed:   c.now(),
-			mode:       mode,
-			contentSHA: sha256hexBytes(data),
-			sourceKey:  src.Key(),
-			pinned:     pin,
+			key:           key,
+			path:          path,
+			sizeB:         int64(len(data)),
+			lastUsed:      c.now(),
+			mode:          mode,
+			contentSHA:    sha256hexBytes(data),
+			sourceKey:     src.Key(),
+			pinned:        pin,
+			deepReadAhead: c.deepActiveLocked(key) || c.deepEnabled(src, mode),
+		}
+		if entry := c.diskEntries[key]; entry.deepReadAhead {
+			c.markDeepLocked(&entry)
+			c.diskEntries[key] = entry
 		}
 		c.diskSizeB += int64(len(data))
 		if pin {
@@ -1417,8 +1476,8 @@ func (c *Cache) getChunkWithOrigin(ctx context.Context, src ChunkSource, mode Mo
 		} else if c.diskSizeB > c.cfg.DiskCacheSizeMB*1024*1024 {
 			c.evictLRU()
 		}
-		c.mu.Unlock()
 	}
+	c.mu.Unlock()
 
 	observeChunk(src, ref, visibleData)
 	return visibleData, false, nil
@@ -1522,6 +1581,7 @@ func (c *Cache) pinnedEvictLocked() {
 		}
 		_ = os.Remove(oldest.path)
 		_ = os.Remove(pinnedMarkerPath(oldest.path))
+		_ = os.Remove(deepMarkerPath(oldest.path))
 		delete(c.diskEntries, oldestKey)
 		c.diskSizeB -= oldest.sizeB
 		c.pinnedSizeB -= oldest.sizeB
@@ -1624,17 +1684,20 @@ func (c *Cache) sessionReaper(key string, sess *readaheadSession) {
 			sess.cancel()
 			return
 		case <-ticker.C:
+			c.sessionMu.Lock()
 			sess.mu.Lock()
 			idle := c.now().Sub(sess.lastUsed)
+			active := sess.activeRequests != 0
 			sess.mu.Unlock()
-			if idle > 2*time.Minute {
+			if !active && idle > 2*time.Minute {
 				c.log.Debug("rangecache: session idle, reaping", "key", key[:8])
 				sess.cancel()
-				c.sessionMu.Lock()
+				c.releaseDiskSession(sess)
 				delete(c.sessions, key)
 				c.sessionMu.Unlock()
 				return
 			}
+			c.sessionMu.Unlock()
 		}
 	}
 }
@@ -1683,7 +1746,9 @@ func (c *Cache) readaheadGoroutine(
 	// PERF-7: ensure cond.Wait() unblocks when context is cancelled.
 	go func() {
 		<-ctx.Done()
+		readaheadMu.Lock()
 		headCond.Broadcast()
+		readaheadMu.Unlock()
 	}()
 	// SF-01: flush any pending suppressed-prefetch-failure summary once this
 	// session's readahead goroutine exits (session reaped/cancelled), so a
@@ -1716,9 +1781,16 @@ func (c *Cache) readaheadGoroutine(
 			// Pick the lowest unfetched, unclaimed chunk in the window.
 			// claimed prevents N sibling goroutines from all fetching the same chunk.
 			readaheadMu.Lock()
-			for off := int64(1); off <= int64(ahead) && head+off < int64(n); off++ {
-				idx := int(head + off)
+			end := min(int(head)+ahead+1, n)
+			if sess.diskKeys != nil {
+				end = c.diskWindowEnd(sess, int(head))
+				c.mu.Lock()
+			}
+			for idx := int(head) + 1; idx < end; idx++ {
 				_, have := readaheadBuf[idx]
+				if sess.diskKeys != nil {
+					_, have = c.diskEntries[sess.diskKeys[idx]]
+				}
 				_, isClaimed := claimed[idx]
 				if !have && !isClaimed {
 					target = idx
@@ -1726,18 +1798,30 @@ func (c *Cache) readaheadGoroutine(
 					break
 				}
 			}
+			if sess.diskKeys != nil {
+				c.mu.Unlock()
+			}
 			readaheadMu.Unlock()
 		}
 
 		if target < 0 {
+			if sess.diskKeys != nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(200 * time.Millisecond):
+				}
+				continue
+			}
 			// PERF-7: wait for the write-head to advance instead of 10ms
 			// polling. headCond is broadcast on every head advance and on
 			// buffer consumption. A 200ms timeout ensures ctx cancellation
 			// and seek detection are still checked promptly.
+			readaheadMu.Lock()
 			if ctx.Err() != nil {
+				readaheadMu.Unlock()
 				return
 			}
-			readaheadMu.Lock()
 			headCond.Wait()
 			readaheadMu.Unlock()
 			continue
@@ -1745,6 +1829,14 @@ func (c *Cache) readaheadGoroutine(
 
 		raCtx := WithStallSignal(ctx, sess.stall)
 		data, err := c.PrefetchChunk(raCtx, src, mode, refs[target])
+		if err == nil && sess.diskKeys != nil {
+			c.mu.Lock()
+			_, stored := c.diskEntries[sess.diskKeys[target]]
+			c.mu.Unlock()
+			if !stored {
+				err = errors.New("disk read-ahead chunk not retained")
+			}
+		}
 		if err != nil {
 			consecFails[target]++
 			fails := consecFails[target]
@@ -1775,7 +1867,7 @@ func (c *Cache) readaheadGoroutine(
 		delete(consecFails, target)
 		readaheadMu.Lock()
 		delete(claimed, target) // release claim
-		if data != nil {
+		if data != nil && sess.diskKeys == nil {
 			readaheadBuf[target] = data
 		}
 		readaheadMu.Unlock()
@@ -1875,7 +1967,7 @@ func (c *Cache) evictLRU() {
 		first := true
 		i := 0
 		for k, entry := range c.diskEntries {
-			if entry.pinned {
+			if entry.pinned || c.deepActiveLocked(k) {
 				continue
 			}
 			if first || entry.lastUsed.Before(oldest.lastUsed) {
@@ -1888,12 +1980,29 @@ func (c *Cache) evictLRU() {
 			}
 		}
 		if first {
+			// Prefer old chunks of active files to their current playback windows.
+			for k, entry := range c.diskEntries {
+				if !entry.pinned && !c.deepWindowLocked(k) && (first || entry.lastUsed.Before(oldest.lastUsed)) {
+					oldestKey, oldest, first = k, entry, false
+				}
+			}
+		}
+		if first {
+			// Preserve the hard limit when active files exceed the entire budget.
+			for k, entry := range c.diskEntries {
+				if !entry.pinned && (first || entry.lastUsed.Before(oldest.lastUsed)) {
+					oldestKey, oldest, first = k, entry, false
+				}
+			}
+		}
+		if first {
 			// Nothing left to evict under the main budget — every remaining
 			// entry is pinned. Stop rather than loop forever; the pinned
 			// tier's own budget (pinnedEvictLocked) governs those entries.
 			break
 		}
 		_ = os.Remove(oldest.path)
+		_ = os.Remove(deepMarkerPath(oldest.path))
 		delete(c.diskEntries, oldestKey)
 		c.diskSizeB -= oldest.sizeB
 		if c.diskSizeB < 0 {
@@ -1916,7 +2025,7 @@ func (c *Cache) sweepOnce(now time.Time) int {
 	c.mu.Lock()
 	var toEvict []diskEntry
 	for key, entry := range c.diskEntries {
-		if entry.pinned {
+		if entry.pinned || c.deepActiveLocked(key) {
 			// TS-1.4: pinned entries are exempt from the TTL sweep;
 			// pinnedEvictLocked bounds them independently.
 			continue
@@ -1933,7 +2042,12 @@ func (c *Cache) sweepOnce(now time.Time) int {
 		default:
 			continue
 		}
+		if entry.deepReadAhead {
+			ttl = time.Duration(c.cfg.DiskReadaheadTTLMin) * time.Minute
+		}
 		if now.Sub(entry.lastUsed) > ttl {
+			_ = os.Remove(entry.path)
+			_ = os.Remove(deepMarkerPath(entry.path))
 			toEvict = append(toEvict, entry)
 			delete(c.diskEntries, key)
 			c.diskSizeB -= entry.sizeB
@@ -1945,7 +2059,6 @@ func (c *Cache) sweepOnce(now time.Time) int {
 	c.mu.Unlock()
 
 	for _, entry := range toEvict {
-		_ = os.Remove(entry.path)
 		c.log.Info("rangecache: ttl sweep evicted",
 			"key", entry.key[:8],
 			"age_min", now.Sub(entry.lastUsed).Minutes())
@@ -1962,6 +2075,9 @@ func (c *Cache) startTTLSweeper(ctx context.Context) {
 		if ft := time.Duration(c.cfg.FullEvictTTLMin) * time.Minute; ft < ttl {
 			ttl = ft
 		}
+	}
+	if c.cfg.DiskReadaheadMB > 0 {
+		ttl = min(ttl, time.Duration(c.cfg.DiskReadaheadTTLMin)*time.Minute)
 	}
 	interval := ttl / 4
 	if interval < time.Minute {
