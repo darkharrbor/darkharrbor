@@ -1654,13 +1654,18 @@ when a total is changed; unchanged totals preserve the current split.
 | `HARRBOR_NNTP_CACHE_MODE` | `readahead` (inherited) | NNTP override: `none`, `readahead`, `disk`, or `full`; unset inherits `HARRBOR_CACHE_MODE` |
 | `HARRBOR_STREAM_CACHE_MODE` | `readahead` (inherited) | CDN/torrent override: `none`, `readahead`, `disk`, or `full`; unset inherits `HARRBOR_CACHE_MODE` |
 | `HARRBOR_DISK_CACHE_SIZE_MB` | `2048` | Shared disk-cache size in MiB |
-| `HARRBOR_DISK_CACHE_TTL_MIN` | `60` | Fresh cache-entry TTL in minutes for `disk` mode |
+| `HARRBOR_DISK_CACHE_TTL_MIN` | `60` | Fresh cache-entry TTL in minutes for ordinary `disk` mode entries |
+| `HARRBOR_NNTP_DISK_READAHEAD_MB` | `4096` | Disk-backed NNTP playback prefetch window in MiB in `disk` mode; `0` restores the segment-based window |
+| `HARRBOR_NNTP_DISK_READAHEAD_TTL_MIN` | `240` | Idle retention in minutes for deep playback cache entries |
 | `HARRBOR_FULL_EVICT_TTL_MIN` | `120` | Full/restored entry TTL in minutes when full-mode eviction is `ttl` |
 | `HARRBOR_FULL_EVICT_MODE` | `ttl` | Full-mode eviction: `ttl`, `manual`, or `never` |
 
 The shipping cache mode is `readahead`. Choose `disk` or `full` when persistent
 rewatch caching justifies disk use; NNTP and stream entries share the configured
-size budget under separate namespaces.
+size budget under separate namespaces. NNTP disk read-ahead uses the shared
+disk size budget, so configure enough disk capacity to hold the desired window.
+The NNTP disk read-ahead settings change neither CDN prefetch nor `readahead`
+mode; both continue to use the segment-based window.
 
 ## CDN / Stream Tuning
 
@@ -2073,12 +2078,14 @@ provided every key is on the allowlist. Source of truth: `tuningKeys`,
 `HARRBOR_SUPPRESSION_TTL_HOURS`, `HARRBOR_SEARCH_BUDGET_CAP`,
 `HARRBOR_SEARCH_BUDGET_SUPPRESS_DAYS`
 
-**NNTP** -- `HARRBOR_NNTP_CONNECTIONS`, `HARRBOR_NNTP_STRIPE`,
+**NNTP** -- `HARRBOR_NNTP_CONNECTIONS`, `HARRBOR_NNTP_ACCOUNT_CONNECTIONS`,
+`HARRBOR_NNTP_SAB_RESERVED_CONNECTIONS`, `HARRBOR_NNTP_STRIPE`,
 `HARRBOR_NNTP_CROSSLANE_SPLICE`, `HARRBOR_NNTP_PREWARM_BYTES`,
 `HARRBOR_NNTP_CACHE_MODE`
 
 **Cache and streaming** -- `HARRBOR_STREAM_CACHE_MODE`,
 `HARRBOR_DISK_CACHE_SIZE_MB`, `HARRBOR_DISK_CACHE_TTL_MIN`,
+`HARRBOR_NNTP_DISK_READAHEAD_MB`, `HARRBOR_NNTP_DISK_READAHEAD_TTL_MIN`,
 `HARRBOR_FULL_EVICT_MODE`, `HARRBOR_FULL_EVICT_TTL_MIN`,
 `HARRBOR_STREAM_CHUNK_SIZE_MB`, `HARRBOR_STREAM_MIN_BUFFER_SEGMENTS`,
 `HARRBOR_STREAM_READAHEAD_WORKERS`, `HARRBOR_STREAM_STALL_WINDOW_SEC`,
@@ -2117,6 +2124,18 @@ so a value set in Compose is overridden by the same key here.
 | `HARRBOR_SEARCH_BUDGET_CAP` | `5` | Maximum searches per item before the budget suppresses further attempts |
 | `HARRBOR_SEARCH_BUDGET_SUPPRESS_DAYS` | `7` | Days an item stays suppressed after exhausting its search budget |
 | `HARRBOR_NNTP_CONNECTIONS` | `8` | Default per-provider NNTP connection count when no per-provider override is set |
+| `HARRBOR_NNTP_ACCOUNT_CONNECTIONS` | `0` | Verified Newshosting account connection limit; zero disables shared account budgeting |
+| `HARRBOR_NNTP_SAB_RESERVED_CONNECTIONS` | `0` | Maximum connections reserved for an external SABnzbd using the same Newshosting account |
+
+For a shared Newshosting account, set the account limit from your provider
+plan and reserve the external SABnzbd server's configured maximum. DarkHarrbor
+uses at most the difference or its configured NNTP connection count, whichever
+is lower. One connection is reserved for direct probe/audit operations; the
+demand and readahead pools share the remaining allocation. For example, a
+verified 100-connection account and a 30-connection SABnzbd reserve cap a
+95-connection DarkHarrbor configuration at 70 physical connections across
+all three pools. At least three DarkHarrbor connections must remain. Other
+named Usenet providers are unaffected.
 | `HARRBOR_NNTP_STRIPE` | `false` | Round-robin healthy NNTP providers per segment (NS-8.4) |
 | `HARRBOR_NNTP_PREWARM_BYTES` | `16777216` | Leading-byte prewarm budget after manifest resolution (16 MiB) |
 | `HARRBOR_READAHEAD_SEEK_WIDEN_MS` | `0` | Milliseconds NNTP readahead stays widened to the pool ceiling after a seek. `0` keeps width pinned at the ceiling always, identical to pre-NS-5.5 behaviour |

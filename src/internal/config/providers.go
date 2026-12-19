@@ -1,7 +1,9 @@
 package config
 
 import (
+	"fmt"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -67,4 +69,43 @@ func providerListValue(cfg *Config, key string) (string, bool) {
 	}
 	raw, ok := os.LookupEnv(key)
 	return raw, ok
+}
+
+// NewshostingBudget returns the connection allowance across all DarkHarrbor
+// pools after reserving the external downloader's share. A zero allowance
+// means budgeting is disabled. The account limit must come from the operator.
+func (c *Config) NewshostingBudget() (int, error) {
+	read := func(key string) (int, error) {
+		raw, ok := c.Lookup(key)
+		if !ok {
+			return 0, nil
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("%s must be a non-negative integer", key)
+		}
+		return n, nil
+	}
+	total, err := read("HARRBOR_NNTP_ACCOUNT_CONNECTIONS")
+	if err != nil {
+		return 0, err
+	}
+	reserve, err := read("HARRBOR_NNTP_SAB_RESERVED_CONNECTIONS")
+	if err != nil {
+		return 0, err
+	}
+	if total == 0 && reserve == 0 {
+		return 0, nil
+	}
+	if total < reserve || total-reserve < 3 {
+		return 0, fmt.Errorf("NNTP account budget must leave at least three connections for DarkHarrbor")
+	}
+	configured := c.NNTP.Connections
+	if configured <= 0 {
+		configured = 8
+	}
+	if configured < 3 {
+		return 0, fmt.Errorf("HARRBOR_NNTP_CONNECTIONS must be at least three with account budgeting enabled")
+	}
+	return min(configured, total-reserve), nil
 }

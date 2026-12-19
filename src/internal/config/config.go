@@ -625,6 +625,10 @@ type Config struct {
 		ReadaheadEnabled bool
 		// ReadaheadMaxSegments is the exponential window cap for prefetch.
 		ReadaheadMaxSegments int
+		// DiskReadaheadMB is the NNTP disk-backed playback window in MiB (0 disables).
+		DiskReadaheadMB int
+		// DiskReadaheadTTLMin is the idle retention of deep playback cache entries.
+		DiskReadaheadTTLMin int
 		// MinBufferSegments is how many segments to prefetch before starting playback.
 		MinBufferSegments int
 		// TailEvict evicts readahead buffer entries behind the lookback window.
@@ -941,6 +945,8 @@ func defaultConfig() Config {
 	cfg.Cache.ReadaheadConnections = 8
 	cfg.Cache.ReadaheadEnabled = true
 	cfg.Cache.ReadaheadMaxSegments = 16
+	cfg.Cache.DiskReadaheadMB = 4096
+	cfg.Cache.DiskReadaheadTTLMin = 240
 	cfg.Cache.MinBufferSegments = 4
 	cfg.Cache.TailEvict = true
 	cfg.Cache.TailLookback = 4
@@ -1109,6 +1115,8 @@ func applyEnv(cfg *Config) {
 		{"HARRBOR_NNTP_DEMAND_CONNECTIONS", &cfg.Cache.DemandConnections},
 		{"HARRBOR_NNTP_READAHEAD_CONNECTIONS", &cfg.Cache.ReadaheadConnections},
 		{"HARRBOR_READAHEAD_MAX_SEGMENTS", &cfg.Cache.ReadaheadMaxSegments},
+		{"HARRBOR_NNTP_DISK_READAHEAD_MB", &cfg.Cache.DiskReadaheadMB},
+		{"HARRBOR_NNTP_DISK_READAHEAD_TTL_MIN", &cfg.Cache.DiskReadaheadTTLMin},
 		{"HARRBOR_READAHEAD_MIN_BUFFER_SEGMENTS", &cfg.Cache.MinBufferSegments},
 		{"HARRBOR_READAHEAD_TAIL_LOOKBACK", &cfg.Cache.TailLookback},
 		{"HARRBOR_DISK_CACHE_TTL_MIN", &cfg.Cache.DiskCacheTTLMin},
@@ -1604,6 +1612,9 @@ func (c *Config) Validate() error {
 	if err := validateSecret("auth.sab_api_key", c.Auth.SABAPIKey); err != nil {
 		return err
 	}
+	if _, err := c.NewshostingBudget(); err != nil {
+		return err
+	}
 	if err := validateCacheModes(c); err != nil {
 		return err
 	}
@@ -1623,6 +1634,12 @@ func validCacheMode(m string) bool {
 // authority selector, and the CDN window size (gate
 // 11.feature_cache_unification).
 func validateCacheModes(c *Config) error {
+	if c.Cache.DiskReadaheadMB < 0 || int64(c.Cache.DiskReadaheadMB) > (1<<63-1)/(1024*1024) {
+		return fmt.Errorf("HARRBOR_NNTP_DISK_READAHEAD_MB must be between 0 and %d", (1<<63-1)/(1024*1024))
+	}
+	if c.Cache.DiskReadaheadTTLMin < 1 || int64(c.Cache.DiskReadaheadTTLMin) > (1<<63-1)/int64(time.Minute) {
+		return fmt.Errorf("HARRBOR_NNTP_DISK_READAHEAD_TTL_MIN must be between 1 and %d", (1<<63-1)/int64(time.Minute))
+	}
 	if !validCacheMode(c.Cache.Mode) {
 		return fmt.Errorf("HARRBOR_CACHE_MODE must be one of none|readahead|disk|full, got %q", c.Cache.Mode)
 	}

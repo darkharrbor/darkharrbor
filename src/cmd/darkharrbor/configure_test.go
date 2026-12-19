@@ -84,3 +84,13 @@ func TestRangeCacheWorkersUseLargestProviderPool(t *testing.T) {
 		t.Fatalf("readahead workers = %d, want 27", got)
 	}
 }
+
+func TestRangeCacheDiskReadaheadConfiguration(t *testing.T) {
+	var cfg config.Config
+	cfg.Cache.DiskReadaheadMB = 4096
+	cfg.Cache.DiskReadaheadTTLMin = 240
+	got := rangecacheConfigFromCfg(&cfg)
+	if got.DiskReadaheadMB != 4096 || got.DiskReadaheadTTLMin != 240 {
+		t.Fatalf("window/TTL not wired: %d MiB, %d min", got.DiskReadaheadMB, got.DiskReadaheadTTLMin)
+	}
+}

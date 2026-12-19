@@ -791,14 +791,27 @@ func main() {
 		if cfg.NNTP.Host == "" {
 			return nntp.Config{}, fmt.Errorf("%w: HARRBOR_NNTP_HOST not set", provider.ErrNotConfigured)
 		}
-		return nntp.Config{
+		budget, err := cfg.NewshostingBudget()
+		if err != nil {
+			return nntp.Config{}, err
+		}
+		ncfg := nntp.Config{
 			Host:        cfg.NNTP.Host,
 			Port:        cfg.NNTP.Port,
 			TLS:         cfg.NNTP.TLS,
 			Username:    cfg.NNTP.Username,
 			Password:    cfg.NNTP.Password,
 			Connections: cfg.NNTP.Connections,
-		}, nil
+		}
+		if budget > 0 {
+			// Probe/audit and streaming use independent physical pools.
+			// Reserve one for direct operations, and cap the combined cache
+			// pools at the remainder of the shared account allocation.
+			ncfg.DirectConnections = 1
+			ncfg.Connections = budget - ncfg.DirectConnections
+			log.Info("newshosting: shared account connection budget", "direct", ncfg.DirectConnections, "cache", ncfg.Connections)
+		}
+		return ncfg, nil
 	})
 
 	// TorBox NNTP News Server (v9.0.0) as an additional selectable usenet
@@ -6000,6 +6013,8 @@ func rangecacheConfigFromCfg(cfg *config.Config) rangecache.Config {
 	return rangecache.Config{
 		ReadaheadEnabled:     cfg.Cache.ReadaheadEnabled,
 		ReadaheadMaxSegments: cfg.Cache.ReadaheadMaxSegments,
+		DiskReadaheadMB:      cfg.Cache.DiskReadaheadMB,
+		DiskReadaheadTTLMin:  cfg.Cache.DiskReadaheadTTLMin,
 		ReadaheadWorkers:     raWorkers,
 		MinBufferSegments:    cfg.Cache.MinBufferSegments,
 		TailEvict:            cfg.Cache.TailEvict,
@@ -6084,6 +6099,7 @@ func attachSegmentCache(cfg *config.Config, providerName string, ncfg nntp.Confi
 		}
 	}
 	cacheCfg = nntp.NormalizeCacheConnections(cacheCfg, ncfg.Connections, nntp.CacheConnectionOverrides{
+		StrictBudget:      ncfg.DirectConnections > 0,
 		TotalExplicit:     hasConfigOverride(cfg, "HARRBOR_NNTP_TOTAL_CONNECTIONS") || provTotalExplicit,
 		DemandExplicit:    hasConfigOverride(cfg, "HARRBOR_NNTP_DEMAND_CONNECTIONS") || provDemandExplicit,
 		ReadaheadExplicit: hasConfigOverride(cfg, "HARRBOR_NNTP_READAHEAD_CONNECTIONS") || provReadaheadExplicit,
