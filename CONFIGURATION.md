@@ -1742,8 +1742,11 @@ keep using `HARRBOR_PROWLARR_INDEXER_IDS` and are unchanged. The fields are
 joined into one text query, because some indexers (DrunkenSlug) have no
 structured audio search. `darkharrbor prowlarr-media-tag [--label NAME]`
 creates the tag (default `darkharrbor-media`) and seeds it with the enabled
-indexers that carry those categories; an existing tag is never changed, so
-indexers you remove from it stay removed. Set `HARRBOR_PROWLARR_MEDIA_TAG` to
+indexers that carry those categories. An existing tag that is already on at
+least one indexer is never changed, so indexers you remove from it stay
+removed; an existing tag on no indexer is seeded like a new one. If a run fails
+after tagging some indexers, a re-run leaves the tag as it is: add the
+remaining indexers it names to the tag in Prowlarr. Set `HARRBOR_PROWLARR_MEDIA_TAG` to
 the same label afterwards.
 
 **Topology:** register DarkHarrbor as `Torznab` at `/torznab/torrent-only` and

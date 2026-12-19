@@ -52,7 +52,15 @@ func prowlarrMediaTag(ctx context.Context, out, errOut io.Writer, cfg *config.Co
 	if err != nil {
 		// Print the failing stage only: Prowlarr error bodies are not echoed.
 		stage, _, _ := strings.Cut(err.Error(), ":")
-		fmt.Fprintf(errOut, "prowlarr-media-tag: %s failed; re-run to finish, or add the remaining indexers to the tag in Prowlarr\n", stage)
+		if len(res.Tagged) == 0 {
+			// The tag is still on no indexer, so a re-run seeds it.
+			fmt.Fprintf(errOut, "prowlarr-media-tag: %s failed; re-run to finish, or add the indexers to the tag in Prowlarr\n", stage)
+			return 1
+		}
+		// Some indexers already carry the tag, so a re-run treats it as in use
+		// and leaves it unchanged: the rest must be added by hand.
+		fmt.Fprintf(errOut, "prowlarr-media-tag: %s failed after tagging %d indexers (%s); a re-run will not add the rest, so add the remaining music/book indexers to tag %q in Prowlarr\n",
+			stage, len(res.Tagged), strings.Join(res.Tagged, ", "), label)
 		return 1
 	}
 	switch {

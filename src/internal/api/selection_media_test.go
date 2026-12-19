@@ -29,6 +29,11 @@ func TestMediaSearchTypeFromCats(t *testing.T) {
 		"":              "",
 		"junk, 3000 ,x": searchTypeMusic,
 		"8000":          "",
+		// Mixed audio and book: always the music lane, whatever the order.
+		"3000,7020":      searchTypeMusic,
+		"7020,3000":      searchTypeMusic,
+		"7000,3030,7020": searchTypeMusic,
+		"7020,3000,5000": "",
 	}
 	for cat, want := range cases {
 		if got := mediaSearchTypeFromCats(cat); got != want {
@@ -48,6 +53,7 @@ func TestRequestedMediaCategories(t *testing.T) {
 		{"3020,5000", prowlarr.CatAudio, []int{3000}}, // unsupported only => family root
 		{"7020", prowlarr.CatBooks, []int{7020}},
 		{"3030", prowlarr.CatBooks, []int{7000}},
+		{"7020,3000", prowlarr.CatAudio, []int{3000}}, // mixed: book categories dropped
 	}
 	for _, c := range cases {
 		if got := requestedMediaCategories(c.cat, c.family); !reflect.DeepEqual(got, c.want) {
