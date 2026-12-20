@@ -50,6 +50,7 @@ services:
       - /mnt/darkharrbor:/data
     networks:
       - arr-net
+      - control
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8381/healthz | grep -q ok || exit 1"]
       interval: 30s
@@ -82,11 +83,14 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
-      - arr-net
+      - control
 
 networks:
   arr-net:
     external: true
+  # Match the installer-generated private Docker proxy network.
+  control:
+    internal: true
 
 volumes:
   darkharrbor-config:
