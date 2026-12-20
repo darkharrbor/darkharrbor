@@ -75,4 +75,24 @@ test "$(grep -Ec '^[[:space:]]+target:[[:space:]]+8382$' "$rendered")" -eq 1
 test "$(grep -Ec '^[[:space:]]+published:[[:space:]]+"8382"$' "$rendered")" -eq 1
 test "$(grep -Ec '^[[:space:]]+protocol:[[:space:]]+tcp$' "$rendered")" -eq 1
 
+# The default deployment must reach the opt-in proxy on its private network,
+# including when the proxy was started earlier by install.sh.
+for compose in docker-compose.yml docker-compose.example.yml; do
+    docker compose -f "$compose" config --format json | python3 -c '
+import json, sys
+config = json.load(sys.stdin)
+assert set(config["services"]["darkharrbor"]["networks"]) == {"arr-net", "control"}
+assert config["networks"]["control"]["name"] == "darkharrbor_control"
+assert config["networks"]["control"]["internal"] is True
+assert "docker-proxy" not in config["services"]
+'
+    docker compose -f "$compose" --profile strm config --format json | python3 -c '
+import json, sys
+config = json.load(sys.stdin)
+proxy = config["services"]["docker-proxy"]
+assert set(proxy["networks"]) == {"control"}
+assert not proxy.get("ports")
+'
+done
+
 echo 'release invariants: PASS'
