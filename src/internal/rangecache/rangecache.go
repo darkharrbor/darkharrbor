@@ -295,6 +295,11 @@ type diskEntry struct {
 	// pinned marks a TS-1.4 hot-head tier entry: exempt from evictLRU and
 	// sweepOnce, bounded instead by pinnedEvictLocked/Config.PinnedBudgetMB.
 	pinned bool
+	// gen identifies the file this entry indexes. It is set once when the
+	// entry is created (startup scan or persist) and survives metadata
+	// updates (lastUsed, deepReadAhead, pinned), so a read-error eviction
+	// can tell "same file, newer metadata" from "file rewritten since".
+	gen uint64
 }
 
 // Cache is the shared byte-range cache. One instance serves both the NNTP
@@ -306,6 +311,10 @@ type Cache struct {
 	mu           sync.Mutex
 	diskEntries  map[string]diskEntry
 	diskSizeB    int64
+	diskGen      uint64 // last diskEntry.gen handed out; guarded by c.mu
+	// readFile reads a cached chunk file; os.ReadFile in production. Test
+	// seam for races between an unlocked disk read and index updates.
+	readFile func(string) ([]byte, error)
 	// pinnedSizeB (TS-1.4) tracks bytes held in the separate pinned tier —
 	// a subset of diskEntries/diskSizeB, guarded by the same c.mu — so
 	// pinnedEvictLocked can bound it independently of the main disk budget.
@@ -446,6 +455,7 @@ func New(cfg Config, log *slog.Logger, coverage ...*playbackcoverage.Tracker) *C
 				mode: ModeFull,
 				// contentSHA left empty: verified on first read, re-fetched if corrupt
 				pinned: pinned,
+				gen:    c.nextDiskGenLocked(),
 			}
 			if info, err := os.Stat(deepMarkerPath(filepath.Join(cfg.DiskCachePath, key))); err == nil {
 				entry := c.diskEntries[key]
@@ -1308,6 +1318,12 @@ func (c *Cache) YieldForPromotion(ctx context.Context, target string, pending in
 	}
 }
 
+// nextDiskGenLocked returns a fresh diskEntry.gen. Caller holds c.mu.
+func (c *Cache) nextDiskGenLocked() uint64 {
+	c.diskGen++
+	return c.diskGen
+}
+
 // getChunk is the class-aware implementation. GetChunk uses FetchDemand;
 // PrefetchChunk uses FetchReadahead so disk-mode prefetch routes through the
 // readahead pool instead of contending on the demand pool (PERF-1). pin
@@ -1327,7 +1343,11 @@ func (c *Cache) readDiskEntry(ctx context.Context, src ChunkSource, ref ChunkRef
 	c.mu.Unlock()
 
 	if ok {
-		data, err := os.ReadFile(entry.path)
+		readFile := c.readFile
+		if readFile == nil {
+			readFile = os.ReadFile
+		}
+		data, err := readFile(entry.path)
 		if err == nil {
 			// PERF-5: SHA-verify only unverified entries (restored from disk
 			// at startup with empty contentSHA). Once verified, trust the
@@ -1367,7 +1387,10 @@ func (c *Cache) readDiskEntry(ctx context.Context, src ChunkSource, ref ChunkRef
 			"key", key[:8], "read_err", err)
 		c.mu.Lock()
 		wasPinned := false
-		if e, still := c.diskEntries[key]; still && e == entry {
+		// Match on gen, not the whole struct: a concurrent lastUsed or
+		// deepReadAhead update (markDeepLocked, persist reuse) still indexes
+		// the same unreadable file and must not keep it alive (NEXT #10052).
+		if e, still := c.diskEntries[key]; still && e.gen == entry.gen {
 			delete(c.diskEntries, key)
 			c.diskSizeB -= e.sizeB
 			if c.diskSizeB < 0 {
@@ -1461,6 +1484,7 @@ func (c *Cache) getChunkWithOrigin(ctx context.Context, src ChunkSource, mode Mo
 			sourceKey:     src.Key(),
 			pinned:        pin,
 			deepReadAhead: c.deepActiveLocked(key) || c.deepEnabled(src, mode),
+			gen:           c.nextDiskGenLocked(),
 		}
 		if entry := c.diskEntries[key]; entry.deepReadAhead {
 			c.markDeepLocked(&entry)
