@@ -99,3 +99,33 @@ func TestClassifyNZBMagicPartialFetchFailureSafelyAbstains(t *testing.T) {
 func magicTestFile(subject string, firstSegmentBytes int64) NZBFile {
 	return NZBFile{Subject: subject, Segments: []NZBSegment{{Number: 1, Bytes: firstSegmentBytes, MessageID: "fixture"}}}
 }
+
+func TestClassifyNZBMagicKeepsMultipleDirectVideos(t *testing.T) {
+	files := []NZBFile{magicTestFile("one", 1024), magicTestFile("two", 1024)}
+	got, err := classifyNZBMagic(context.Background(), files, func(_ context.Context, index int, _ NZBFile) ([]byte, error) {
+		if index == 0 {
+			return []byte("\x1a\x45\xdf\xa3"), nil
+		}
+		return []byte("\x00\x00\x00\x18ftypisom"), nil
+	})
+	if err != nil || got.Ambiguous || !reflect.DeepEqual(got.VideoFileIndexes, []int{0, 1}) {
+		t.Fatalf("classification = %+v, err %v", got, err)
+	}
+}
+
+func TestClassifyObfuscatedSeasonPackBeyondInitialMagicWindow(t *testing.T) {
+	files := make([]NZBFile, 0, 25)
+	for i := 0; i < 24; i++ {
+		files = append(files, magicTestFile("opaque", 1024))
+	}
+	files = append(files, magicTestFile("metadata.sfv", 1024))
+	got, err := classifyNZBMagic(context.Background(), files, func(_ context.Context, index int, _ NZBFile) ([]byte, error) {
+		if index >= 24 {
+			t.Fatalf("read explicit metadata index %d", index)
+		}
+		return []byte("\x1a\x45\xdf\xa3"), nil
+	})
+	if err != nil || got.Ambiguous || len(got.VideoFileIndexes) != 24 {
+		t.Fatalf("classification = %+v, err %v", got, err)
+	}
+}

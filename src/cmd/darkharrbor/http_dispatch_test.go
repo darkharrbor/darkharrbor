@@ -57,7 +57,7 @@ func TestResolveItemDispatchesHTTP(t *testing.T) {
 	}
 	// nil provider/writer/prober: HTTP must return before touching any of them.
 	resolveItem(context.Background(), log, nil, st, nil, nil, 0, "http://dh:8381",
-		nil, nil, item, "secret", "/tmp", "", nil, nil, spy, nil, nil, nil, nil, nil)
+		nil, nil, item, "secret", "/tmp", "", nil, nil, spy, nil, nil, nil, nil, nil, nil)
 	if !called {
 		t.Fatal("http resolver was not dispatched")
 	}
@@ -70,7 +70,7 @@ func TestResolveItemHTTPWithoutResolverFailsClosed(t *testing.T) {
 	item := httpItem(t, st, "http-dispatch-2", store.StateResolving)
 
 	resolveItem(context.Background(), log, nil, st, nil, nil, 0, "http://dh:8381",
-		nil, nil, item, "secret", "/tmp", "", nil, nil, nil, nil, nil, nil, nil, nil)
+		nil, nil, item, "secret", "/tmp", "", nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	got, err := st.GetItemByID(context.Background(), item.ID)
 	if err != nil {
 		t.Fatal(err)

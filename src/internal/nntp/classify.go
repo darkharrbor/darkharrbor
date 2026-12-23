@@ -19,16 +19,19 @@ const (
 // Ambiguous means distinct recognized signatures were observed and callers
 // must abstain rather than falling back to a filename hint.
 type MagicClassification struct {
-	Format    archiveparser.Format
-	FileIndex int
-	Inspected int
-	Ambiguous bool
+	Format           archiveparser.Format
+	FileIndex        int
+	Inspected        int
+	Ambiguous        bool
+	VideoFileIndexes []int
 }
 
 type magicPrefixFetcher func(context.Context, int, NZBFile) ([]byte, error)
 
-// ClassifyNZBMagic inspects at most the first segment of the eight largest
-// non-PAR2 files through the existing cancellable acquisition path.
+// ClassifyNZBMagic starts with the eight largest non-PAR2 files. Once
+// direct video is confirmed, inspect remaining opaque candidates to avoid
+// losing episodes whose filenames were obfuscated. Named video files and
+// explicit sidecars need no additional read.
 func (p *NNTPProvider) ClassifyNZBMagic(ctx context.Context, itemID string, nzb NZB) (MagicClassification, error) {
 	return classifyNZBMagic(ctx, nzb.Files, func(ctx context.Context, fileIndex int, file NZBFile) ([]byte, error) {
 		src, err := p.archiveByteSource(withAccountingItemID(ctx, itemID), fileIndex, file.Segments[:1])
@@ -54,8 +57,21 @@ func classifyNZBMagic(ctx context.Context, files []NZBFile, fetch magicPrefixFet
 	var lastErr error
 	candidates := 0
 	for fileIndex, file := range files {
-		if candidates == magicCandidateLimit {
-			break
+		extraVideoScan := candidates >= magicCandidateLimit
+		if extraVideoScan {
+			if observed != archiveparser.FormatMKV && observed != archiveparser.FormatMP4 {
+				break
+			}
+			if isSevenZipSidecarSubject(file.Subject) {
+				continue
+			}
+			namedVideo := false
+			for _, filename := range subjectFilenames(file.Subject) {
+				namedVideo = namedVideo || isVideoFilename(filename)
+			}
+			if namedVideo {
+				continue
+			}
 		}
 		if isPAR2Subject(file.Subject) || len(file.Segments) == 0 {
 			continue
@@ -84,16 +100,29 @@ func classifyNZBMagic(ctx context.Context, files []NZBFile, fetch magicPrefixFet
 		if format == archiveparser.FormatUnknown {
 			continue
 		}
+		if extraVideoScan && format != archiveparser.FormatMKV && format != archiveparser.FormatMP4 {
+			// The release is already classified. A later companion
+			// archive cannot turn the confirmed video pack into a RAR.
+			continue
+		}
+		if format == archiveparser.FormatMKV || format == archiveparser.FormatMP4 {
+			result.VideoFileIndexes = append(result.VideoFileIndexes, fileIndex)
+		}
 		if observed == archiveparser.FormatUnknown {
 			observed = format
 			result.Format = format
 			result.FileIndex = fileIndex
 			continue
 		}
+		if (format == archiveparser.FormatMKV || format == archiveparser.FormatMP4) &&
+			(observed == archiveparser.FormatMKV || observed == archiveparser.FormatMP4) {
+			continue
+		}
 		if format != observed {
 			result.Format = archiveparser.FormatUnknown
 			result.FileIndex = -1
 			result.Ambiguous = true
+			result.VideoFileIndexes = nil
 			return result, nil
 		}
 	}
@@ -101,6 +130,7 @@ func classifyNZBMagic(ctx context.Context, files []NZBFile, fetch magicPrefixFet
 		result.Format = archiveparser.FormatUnknown
 		result.FileIndex = -1
 		result.Ambiguous = false
+		result.VideoFileIndexes = nil
 		return result, lastErr
 	}
 	return result, nil

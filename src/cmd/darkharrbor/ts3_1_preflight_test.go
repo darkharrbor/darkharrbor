@@ -135,7 +135,7 @@ func TestResolveItemGrabPreflightSuccessNotifiesAndRecordsPositive(t *testing.T)
 
 	resolveItem(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)), prov, st, writer, nil, 0,
 		"http://darkharrbor:8381", nil, nil, item, strings.Repeat("s", 32), root, "",
-		rn, cfg, nil, nil, nil, nil, triggerRepair, nil)
+		rn, cfg, nil, nil, nil, nil, triggerRepair, nil, nil)
 
 	got, err := st.GetItemByID(ctx, item.ID)
 	if err != nil {
@@ -190,7 +190,7 @@ func TestResolveItemGrabPreflightFailureWithholdsCompletionAndRepairs(t *testing
 
 	resolveItem(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)), prov, st, writer, nil, 0,
 		"http://darkharrbor:8381", nil, nil, item, strings.Repeat("s", 32), root, "",
-		rn, cfg, nil, nil, nil, nil, triggerRepair, nil)
+		rn, cfg, nil, nil, nil, nil, triggerRepair, nil, nil)
 
 	got, err := st.GetItemByID(ctx, item.ID)
 	if err != nil {
@@ -239,7 +239,7 @@ func TestResolveItemGrabPreflightRateLimitedIsInconclusive(t *testing.T) {
 
 	resolveItem(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)), prov, st, writer, nil, 0,
 		"http://darkharrbor:8381", nil, nil, item, strings.Repeat("s", 32), root, "",
-		rn, cfg, nil, nil, nil, nil, triggerRepair, nil)
+		rn, cfg, nil, nil, nil, nil, triggerRepair, nil, nil)
 
 	got, err := st.GetItemByID(ctx, item.ID)
 	if err != nil {

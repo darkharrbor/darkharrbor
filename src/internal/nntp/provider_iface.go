@@ -79,12 +79,11 @@ func (p *NNTPProvider) CorrectedTotal(ctx context.Context, itemID string, nzbDat
 	if err != nil || len(nzb.Files) == 0 {
 		return 0
 	}
-	files := nzb.Files
-	videoFiles := filterNZBVideoFiles(files)
-	if len(videoFiles) > 0 {
-		files = videoFiles
-	}
+	files := indexedNZBFiles(ctx, nzb.Files)
 	if fileIndex < 0 || fileIndex >= len(files) {
+		if HasExactFileIndex(ctx) {
+			return 0
+		}
 		fileIndex = 0
 	}
 	main := files[fileIndex]

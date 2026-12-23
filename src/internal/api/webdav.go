@@ -215,7 +215,7 @@ func (s *Server) webdavPropfind(w http.ResponseWriter, r *http.Request) {
 		responses := []davResponse{collectionResponse(path.href(category, relDir)+"/", relDir)}
 		for _, name := range s.nzbFileNamesFor(r.Context(), item) {
 			href := path.href(category, relDir, name+".mkv")
-			responses = append(responses, fileResponse(href, name+".mkv", nzbVisibleFileSize(item, name), item.CreatedAt))
+			responses = append(responses, fileResponse(href, name+".mkv", s.nzbVisibleFileSize(ctx, item, name), item.CreatedAt))
 		}
 		writeMultiStatus(w, davMultiStatus{XMLNS: "DAV:", Responses: responses})
 
@@ -234,7 +234,7 @@ func (s *Server) webdavPropfind(w http.ResponseWriter, r *http.Request) {
 		}
 		href := path.href(category, relDir, fileName)
 		stem := strings.TrimSuffix(fileName, ".mkv")
-		responses := []davResponse{fileResponse(href, fileName, nzbVisibleFileSize(item, stem), item.CreatedAt)}
+		responses := []davResponse{fileResponse(href, fileName, s.nzbVisibleFileSize(ctx, item, stem), item.CreatedAt)}
 		writeMultiStatus(w, davMultiStatus{XMLNS: "DAV:", Responses: responses})
 
 	default:
@@ -311,11 +311,19 @@ func (s *Server) nzbEffectiveSize(ctx context.Context, item *store.Item, prov pr
 		}
 		return manifest.Entries[fileIndex].Size
 	}
-	if prov == nil || item.SourceURI == nil || *item.SourceURI == "" {
-		return item.TotalSize
-	}
-	if corrected := prov.CorrectedTotal(ctx, item.ID, []byte(*item.SourceURI), fileIndex); corrected > 0 {
-		return corrected
+	if item.SourceURI != nil && *item.SourceURI != "" {
+		if prov != nil {
+			if corrected := prov.CorrectedTotal(ctx, item.ID, []byte(*item.SourceURI), fileIndex); corrected > 0 {
+				return corrected
+			}
+		}
+		if nntp.HasExactFileIndex(ctx) {
+			parsed, err := nntp.ParseNZB([]byte(*item.SourceURI))
+			if err != nil || fileIndex < 0 || fileIndex >= len(parsed.Files) {
+				return 0
+			}
+			return parsed.Files[fileIndex].TotalBytes
+		}
 	}
 	return item.TotalSize
 }
@@ -386,8 +394,14 @@ func (s *Server) webdavGet(w http.ResponseWriter, r *http.Request) {
 	}
 	usenetName, usenetProv, usenetOK := s.pickUsenetProvider(item)
 	effSize := s.nzbEffectiveSize(r.Context(), item, usenetProv, fileIndex)
-	ctx := playbackcoverage.WithRepresentation(r.Context(), s.playbackRepresentationID(r.Context(), item, strconv.Itoa(fileIndex)))
-	ctx = withPlaybackProposalTarget(ctx, item, strconv.Itoa(fileIndex), effSize)
+	probeOnly := r.URL.Query().Get("probe") == "1"
+	ctx := r.Context()
+	if probeOnly {
+		ctx = rangecache.WithProbe(ctx)
+	} else {
+		ctx = playbackcoverage.WithRepresentation(ctx, s.playbackRepresentationID(ctx, item, strconv.Itoa(fileIndex)))
+		ctx = withPlaybackProposalTarget(ctx, item, strconv.Itoa(fileIndex), effSize)
+	}
 	r = r.WithContext(ctx)
 	if webdavRangeUnsatisfiable(r.Header.Get("Range"), effSize) {
 		writeWebDAVRangeNotSatisfiable(w, effSize)
@@ -402,8 +416,10 @@ func (s *Server) webdavGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.persistLastPlayedAt(r.Context(), item); err != nil {
-		s.log.Warn("webdav: update last_played_at failed", "item_id", item.ID, "error", err)
+	if !probeOnly {
+		if err := s.persistLastPlayedAt(r.Context(), item); err != nil {
+			s.log.Warn("webdav: update last_played_at failed", "item_id", item.ID, "error", err)
+		}
 	}
 
 	s.log.Info("webdav: play started",
@@ -417,8 +433,13 @@ func (s *Server) webdavGet(w http.ResponseWriter, r *http.Request) {
 	if bps := streamBitrateForItem(item, strconv.Itoa(fileIndex)); bps > 0 {
 		streamCtx = rangecache.WithStreamBitrate(streamCtx, bps)
 	}
-	contentKey := s.nntpContentKey(streamCtx, item)
-	s.prefetchNNTPSeek(streamCtx, item, usenetProv, fileIndex, contentKey, r.Header.Get("Range"))
+	var contentKey string
+	if probeOnly {
+		contentKey = nntp.ContentKey([]byte(*item.SourceURI))
+	} else {
+		contentKey = s.nntpContentKey(streamCtx, item)
+		s.prefetchNNTPSeek(streamCtx, item, usenetProv, fileIndex, contentKey, r.Header.Get("Range"))
+	}
 	streamWriter := http.ResponseWriter(w)
 	if effSize > 0 {
 		streamWriter = &webdavEffectiveSizeWriter{ResponseWriter: w, total: effSize}
@@ -435,7 +456,7 @@ func (s *Server) webdavGet(w http.ResponseWriter, r *http.Request) {
 			s.log.Debug("webdav: rar stream ended by client", "item_id", item.ID, "error", streamErr)
 		} else if streamErr != nil {
 			s.log.Warn("webdav: rar stream error", "item_id", item.ID, "error", streamErr)
-		} else {
+		} else if !probeOnly {
 			// NS-5.4: idle-only one-episode look-ahead prewarm, only after a
 			// clean stream (never on a failed/aborted one). Best-effort,
 			// bounded, and non-blocking -- see nntp_next_episode.go.
@@ -558,6 +579,7 @@ func (s *Server) webdavResolveItem(r *http.Request) (*store.Item, int, error) {
 			return nil, 0, fmt.Errorf("materialized nzb_file_index out of range")
 		}
 		fileIndex = persistedExact
+		*r = *r.WithContext(nntp.WithExactFileIndex(r.Context()))
 	} else if requestRaw != "" {
 		return nil, 0, fmt.Errorf("unexpected nzb_file_index")
 	}
@@ -649,6 +671,20 @@ func nzbReleaseDirName(item *store.Item) string {
 		name = name[:len(name)-4]
 	}
 	return sanitizeWebDAVName(name)
+}
+
+func (s *Server) nzbVisibleFileSize(ctx context.Context, item *store.Item, stem string) int64 {
+	if item.SourceURI != nil && !item.IsRARSplit() && !item.IsSevenZipArchive() && !item.IsZIPArchive() {
+		index, ok, err := nzbPersistedFileIndex(item, stem)
+		if err == nil && !ok {
+			index, ok = s.nzbBlobFileIndex(ctx, item.ID, stem)
+		}
+		if err == nil && ok {
+			_, prov, _ := s.pickUsenetProvider(item)
+			return s.nzbEffectiveSize(nntp.WithExactFileIndex(ctx), item, prov, index)
+		}
+	}
+	return nzbVisibleFileSize(item, stem)
 }
 
 func nzbVisibleFileSize(item *store.Item, stem string) int64 {
@@ -802,20 +838,31 @@ func (s *Server) nzbBlobStreamIndex(ctx context.Context, itemID, stem string) (i
 	return idx, true
 }
 
-// nzbFileNamesFor is nzbFileNames with a strm_blobs fallback: when no .strm
-// is left on disk, the stored rows (sorted like os.ReadDir) name the files.
+// nzbFileNamesFor includes persisted pointers for individual files already
+// moved by an Arr, even while other files of the same pack remain on disk.
 func (s *Server) nzbFileNamesFor(ctx context.Context, item *store.Item) []string {
 	names := nzbFileNames(item)
-	if s.store == nil || !(len(names) == 1 && names[0] == nzbReleaseDirName(item)) {
+	if s.store == nil {
 		return names
 	}
 	blobs, err := s.store.GetStrmBlobs(ctx, item.ID)
 	if err != nil || len(blobs) == 0 {
 		return names
 	}
-	out := make([]string, 0, len(blobs))
+	seen := make(map[string]bool)
+	var out []string
+	if !(len(names) == 1 && names[0] == nzbReleaseDirName(item)) {
+		for _, name := range names {
+			seen[strings.ToLower(name)] = true
+			out = append(out, name)
+		}
+	}
 	for _, b := range blobs {
-		out = append(out, strings.TrimSuffix(filepath.Base(b.RelPath), ".strm"))
+		name := strings.TrimSuffix(filepath.Base(b.RelPath), ".strm")
+		if !seen[strings.ToLower(name)] {
+			seen[strings.ToLower(name)] = true
+			out = append(out, name)
+		}
 	}
 	sort.Strings(out)
 	return out

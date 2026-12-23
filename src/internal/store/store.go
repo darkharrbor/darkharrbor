@@ -592,6 +592,11 @@ func (s *Store) FindActiveBySubmissionKey(ctx context.Context, submissionKey str
 	return item, err
 }
 
+// sabImportTimeout bounds the time an unacknowledged completed download is
+// offered to an Arr for import. A full day leaves room for large season packs
+// and transient library outages before Failed Download Handling takes over.
+const sabImportTimeout = 24 * time.Hour
+
 func (s *Store) ListSABHistoryItems(ctx context.Context, clientKind ClientKind, category string, limit int) ([]*Item, error) {
 	// For SAB history: removed items stay visible for a short tail window so
 	// Sonarr can read the storage path and finish its post-import handshake —
@@ -601,11 +606,23 @@ func (s *Store) ListSABHistoryItems(ctx context.Context, clientKind ClientKind, 
 	// entries deleted every ~90s all day). The history delete is a no-op on an
 	// already-removed item, so the loop never converged; a 15-minute tail
 	// covers the real handshake and lets zombies age out.
-	query := `SELECT ` + itemColumns + ` FROM items WHERE client_kind=?
+	// Bound completed-download handling by the time the item entered Ready,
+	// rather than updated_at (ordinary playback and provider updates can move
+	// that timestamp forward). Report expiration only to the download client:
+	// some files of a rejected pack may already be in the library and must
+	// remain streamable. Existing items without a Ready event use updated_at.
+	query := `SELECT ` + itemColumns + `,
+	  CASE WHEN state = 'ready' AND download_consumed = 0 AND
+	    COALESCE((SELECT MAX(julianday(created_at)) FROM item_events
+	      WHERE item_id = items.id AND to_state = 'ready'
+	        AND (from_state IS NULL OR from_state != 'ready')), julianday(updated_at)) <= julianday(?)
+	    THEN 1 ELSE 0 END
+	  FROM items WHERE client_kind=?
 	  AND COALESCE(json_extract(metadata_json,'$.sab_history_hidden'),0) != 1
 	  AND (state IN ('ready','failed')
-	       OR (state = 'removed' AND updated_at > datetime('now','-15 minutes')))`
-	args := []any{string(clientKind)}
+	       OR (state = 'removed' AND julianday(updated_at) > julianday(?)))`
+	now := s.now()
+	args := []any{formatTime(now.Add(-sabImportTimeout)), string(clientKind), formatTime(now.Add(-15 * time.Minute))}
 	if category != "" {
 		query += ` AND category=?`
 		args = append(args, category)
@@ -617,7 +634,24 @@ func (s *Store) ListSABHistoryItems(ctx context.Context, clientKind ClientKind, 
 		return nil, fmt.Errorf("list sab history items: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
-	return scanItems(rows)
+	var items []*Item
+	for rows.Next() {
+		var importExpired bool
+		item, err := scanItem(rows, &importExpired)
+		if err != nil {
+			return nil, err
+		}
+		if importExpired {
+			item.State = StateFailed
+			message := "Completed download not acknowledged after 24 hours"
+			item.ErrorMessage = &message
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate sab history items: %w", err)
+	}
+	return items, nil
 }
 
 // HideFromSABHistory marks an item as deleted-from-history by the arr. The
@@ -1090,7 +1124,7 @@ func scanItems(rows *sql.Rows) ([]*Item, error) {
 	return items, nil
 }
 
-func scanItem(s scanner) (*Item, error) {
+func scanItem(s scanner, extra ...any) (*Item, error) {
 	var (
 		item             Item
 		sourceType       string
@@ -1120,7 +1154,7 @@ func scanItem(s scanner) (*Item, error) {
 		downloadConsumed int
 	)
 
-	if err := s.Scan(
+	dest := []any{
 		&item.ID, &item.PublicID,
 		&sourceType, &clientKind,
 		&item.Category, &state, &item.SubmissionKey,
@@ -1135,7 +1169,8 @@ func scanItem(s scanner) (*Item, error) {
 		&provider,
 		&resolveKey,
 		&downloadConsumed,
-	); err != nil {
+	}
+	if err := s.Scan(append(dest, extra...)...); err != nil {
 		return nil, err
 	}
 

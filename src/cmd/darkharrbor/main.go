@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -1350,7 +1351,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				runResolveCycle(ctx, log, prov, provSet.Providers, st, writer, prober, cfg.Probe.ProbeBytes, cfg.Server.BaseURL, nntpProviders, provSet.UsenetOrder, cfg.Server.StreamSecret, cfg.Data.Root, cfg.Stub.Authority, readyNotify, cfg, srv.ResolveHTTPItem, expSvc, nntpExpSvc, torrentGov, srv.TriggerRepairAsync, srv.CheckIdentity)
+				runResolveCycle(ctx, log, prov, provSet.Providers, st, writer, prober, cfg.Probe.ProbeBytes, cfg.Server.BaseURL, nntpProviders, provSet.UsenetOrder, cfg.Server.StreamSecret, cfg.Data.Root, cfg.Stub.Authority, readyNotify, cfg, srv.ResolveHTTPItem, expSvc, nntpExpSvc, torrentGov, srv.TriggerRepairAsync, srv.CheckIdentity, srv.PrimeTorBoxProbeURLs)
 			}
 		}
 	}()
@@ -2399,6 +2400,7 @@ func runResolveCycle(
 	torrentGov *accountgov.Governor,
 	triggerRepair func(*store.Item),
 	checkIdentity func(context.Context, *store.Item, int, int, *mediatruth.Facts),
+	primeProbeURLs func(context.Context, *store.Item, []provider.CachedFile),
 ) {
 	workerID := "resolve-cycle"
 	items, err := st.ClaimItemsDue(ctx, workerID, []store.ItemState{store.StateResolving}, time.Now(), 20)
@@ -2421,7 +2423,7 @@ func runResolveCycle(
 					itemProv = p
 				}
 			}
-			resolveItem(ctx, log, itemProv, st, writer, prober, probeBytes, baseProxyURL, nntpProviders, usenetOrder, item, streamSecret, dataRoot, stubAuthority, rn, cfg, httpResolve, expSvc, nntpExpSvc, torrentGov, triggerRepair, checkIdentity)
+			resolveItem(ctx, log, itemProv, st, writer, prober, probeBytes, baseProxyURL, nntpProviders, usenetOrder, item, streamSecret, dataRoot, stubAuthority, rn, cfg, httpResolve, expSvc, nntpExpSvc, torrentGov, triggerRepair, checkIdentity, primeProbeURLs)
 		}(item)
 	}
 }
@@ -2623,6 +2625,7 @@ func resolveItem(
 	torrentGov *accountgov.Governor,
 	triggerRepair func(*store.Item),
 	checkIdentity func(context.Context, *store.Item, int, int, *mediatruth.Facts),
+	primeProbeURLs func(context.Context, *store.Item, []provider.CachedFile),
 ) {
 	// HTTP items dispatch to the shared one-pass HTTP resolver
 	// (api.Server.ResolveHTTPItem) — the same pass the per-grab goroutine
@@ -2768,9 +2771,17 @@ func resolveItem(
 					if len(rarVolumes) == 0 {
 						rarVolumes = cachedFiles
 					}
+					if primeProbeURLs != nil {
+						primeProbeURLs(ctx, item, rarVolumes)
+					}
 					resolveCDNRARItem(ctx, log, st, writer, baseProxyURL, item,
 						rarVolumes, cachedFiles, tm, cfg, prov, torrentGov, streamSecret, rn)
 				case "zip":
+					if primeProbeURLs != nil {
+						archive := []provider.CachedFile{archErr.ArchiveFile}
+						primeProbeURLs(ctx, item, archive)
+						archErr.ArchiveFile = archive[0]
+					}
 					resolveCDNZIPItem(ctx, log, st, writer, baseProxyURL, item,
 						archErr.ArchiveFile, cachedFiles, tm, cfg, prov, torrentGov)
 				case "7z":
@@ -2823,6 +2834,28 @@ func resolveItem(
 
 		item.StrmPath = &strmPath
 		item.Cached = true
+		if primeProbeURLs != nil {
+			// Prime the same video candidates as the writer, then reuse those
+			// direct URLs in the existing grab-time preflight below.
+			matched := output.MatchTorrentMetaBySize(cachedFiles, tm)
+			var videoFiles []provider.CachedFile
+			var videoIndices []int
+			for i, file := range cachedFiles {
+				if isVideoFilename(file.Name) || isVideoFilename(file.RelativePath) ||
+					(matched[i] != nil && isVideoFilename(matched[i].Path)) {
+					videoFiles = append(videoFiles, file)
+					videoIndices = append(videoIndices, i)
+				}
+			}
+			if len(videoFiles) == 0 {
+				primeProbeURLs(ctx, item, cachedFiles) // writer's unknown-extension fallback
+			} else {
+				primeProbeURLs(ctx, item, videoFiles)
+				for i, idx := range videoIndices {
+					cachedFiles[idx].RequestDLURL = videoFiles[i].RequestDLURL
+				}
+			}
+		}
 
 		// Sum real file sizes and store file list for accurate qBit API reporting.
 		// B-N3: file_list stores provider IDs only (file_id, name, size).
@@ -3516,7 +3549,11 @@ func resolveCDNRARItem(
 			scheduleResolveRetry(ctx, log, st, item, 60*time.Second, "cdnrar: invalid provider volume metadata")
 			return
 		}
-		dlURL, err := prov.RequestDownloadURL(ctx, item, volume.FileID)
+		dlURL := volume.RequestDLURL
+		var err error
+		if dlURL == "" {
+			dlURL, err = prov.RequestDownloadURL(ctx, item, volume.FileID)
+		}
 		if err != nil || dlURL == "" {
 			scheduleResolveRetry(ctx, log, st, item, 60*time.Second, "cdnrar: request volume: "+httpstream.Sanitize(err))
 			return
@@ -3687,7 +3724,11 @@ func resolveCDNZIPItem(
 	log = log.With("item_id", item.ID, "display_name", item.DisplayName)
 
 	// Step 1: get a fresh CDN URL for the ZIP file.
-	dlURL, dlErr := prov.RequestDownloadURL(ctx, item, archiveFile.FileID)
+	dlURL := archiveFile.RequestDLURL
+	var dlErr error
+	if dlURL == "" {
+		dlURL, dlErr = prov.RequestDownloadURL(ctx, item, archiveFile.FileID)
+	}
 	if dlErr != nil || dlURL == "" {
 		log.Warn("resolveCDNZIP: requestdl failed (retry)", "error", dlErr)
 		scheduleResolveRetry(ctx, log, st, item, 60*time.Second, fmt.Sprintf("cdnzip: requestdl: %v", dlErr))
@@ -5053,18 +5094,21 @@ func resolveNZBItem(
 		return
 	}
 
-	// Ordinary subjects retain the historical filtered-video index. A PAR2-
-	// recovered direct file carries its exact ParseNZB index in the WebDAV URL
-	// so playback cannot silently select a PAR2/NFO/other payload.
+	// Multi-file packs and recovered direct files carry the exact ParseNZB
+	// index so playback cannot silently select a different payload.
 	// Torrent parity (scopeVideoToReleaseTitle): an oversized pack posted
 	// under a single-season/episode title writes only the titled range. A
-	// keep-mask, not a filter, because non-exact entries are addressed by
-	// their position i in videoFiles.
-	subjects := make([]string, len(videoFiles))
+	// keep-mask preserves the stable positions in videoFiles.
+	videoFiles = addNZBCompanionEpisodeHints(nzbFiles, videoFiles)
+	subjects := nzbDirectVideoNames(item.DisplayName, videoFiles)
+	scopeNames := make([]string, len(videoFiles))
 	for i, selection := range videoFiles {
-		subjects[i] = nzbSubjectFileName(selection.File.Subject)
+		scopeNames[i] = nzbVideoSubjectName(selection.File.Subject)
+		if _, _, ok := identitycheck.ParseSeasonEpisode(scopeNames[i]); !ok {
+			scopeNames[i] = selection.File.Subject
+		}
 	}
-	inScope := output.ReleaseScopeKeep(item.DisplayName, subjects)
+	inScope := output.ReleaseScopeKeep(item.DisplayName, scopeNames)
 	if skipped := countFalse(inScope); skipped > 0 {
 		log.Info("resolveNZB: scoped pack to release title", "files", len(videoFiles), "skipped", skipped)
 	}
@@ -5077,8 +5121,9 @@ func resolveNZBItem(
 		}
 		var strmPath, strmURL string
 		var err error
-		if exactVideoIndexes[selection.NZBFileIdx] {
-			strmPath, strmURL, err = writeNZBStrmExactNZBFile(item, baseProxyURL, writer.StrmRoot(), selection.NZBFileIdx, selection.File.Subject)
+		if len(videoFiles) > 1 || exactVideoIndexes[selection.NZBFileIdx] {
+			idx := selection.NZBFileIdx
+			strmPath, strmURL, err = writeNZBStrmNamed(item, baseProxyURL, writer.StrmRoot(), subjects[i], &idx)
 		} else {
 			strmPath, strmURL, err = writeNZBStrm(item, baseProxyURL, writer.StrmRoot(), i, selection.File.Subject)
 		}
@@ -5091,11 +5136,20 @@ func resolveNZBItem(
 		// "db"); the on-disk .strm is the materialization receipt. NZB .strm
 		// files are written here (not by output.StrmWriter), so persistence is
 		// done here rather than via the writer's blob sink.
-		if stubAuthority == "db" {
-			if rel, relErr := filepath.Rel(dataRoot, strmPath); relErr == nil && !strings.HasPrefix(rel, "..") {
+		exactPointer := len(videoFiles) > 1 || exactVideoIndexes[selection.NZBFileIdx]
+		if stubAuthority == "db" || exactPointer {
+			rel, relErr := filepath.Rel(dataRoot, strmPath)
+			if relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
 				if perr := st.UpsertStrmBlobAt(ctx, item.ID, i, rel, strmURL); perr != nil {
-					log.Warn("resolveNZB: persist strm blob failed (non-fatal)", "file_index", i, "error", perr)
+					log.Warn("resolveNZB: persist strm blob failed", "file_index", i, "error", perr)
+					if exactPointer {
+						scheduleResolveRetry(ctx, log, st, item, 60*time.Second, "persist NZB index failed")
+						return
+					}
 				}
+			} else if exactPointer {
+				scheduleResolveRetry(ctx, log, st, item, 60*time.Second, "NZB pointer path outside data root")
+				return
 			}
 		}
 		if nfoErr := writer.WriteProviderNFO(ctx, item, fmt.Sprintf("nzb-%d", i), strmPath); nfoErr != nil {
@@ -5234,7 +5288,7 @@ func resolveNZBItem(
 			largestIndex = 0
 		}
 		prewarmIndex := largestIndex
-		if exactVideoIndexes[videoFiles[largestIndex].NZBFileIdx] {
+		if len(videoFiles) > 1 || exactVideoIndexes[videoFiles[largestIndex].NZBFileIdx] {
 			prewarmIndex = videoFiles[largestIndex].NZBFileIdx
 		}
 		runNNTPPrewarm(ctx, log, st, item, nntpExpSvc, np.PrewarmFileSource(
@@ -5701,22 +5755,24 @@ type nzbVideoSelection struct {
 	File       nntp.NZBFile
 }
 
-// selectNZBVideoFiles preserves the historical subject-substring classifier
-// while retaining each file's exact index in ParseNZB's stable size-sorted
-// list. PAR2-recovered subjects are quoted real names, so they pass this same
-// compatibility path without introducing a second video classifier.
+// selectNZBVideoFiles extracts the video filename rather than treating
+// companions such as episode.mkv.par2 as videos. Keep each raw parsed index.
 func selectNZBVideoFiles(files []nntp.NZBFile) []nzbVideoSelection {
 	var out []nzbVideoSelection
 	for idx, file := range files {
-		lower := strings.ToLower(file.Subject)
-		for _, ext := range nzbVideoExts {
-			if strings.Contains(lower, ext) {
-				out = append(out, nzbVideoSelection{NZBFileIdx: idx, File: file})
-				break
-			}
+		if isPAR2VideoName(nzbVideoSubjectName(file.Subject)) {
+			out = append(out, nzbVideoSelection{NZBFileIdx: idx, File: file})
 		}
 	}
 	return out
+}
+
+func nzbVideoSubjectName(subject string) string {
+	name := nzbSubjectFileName(html.UnescapeString(subject))
+	if before, _, ok := strings.Cut(name, " yEnc"); ok {
+		name = before
+	}
+	return strings.TrimSpace(name)
 }
 
 func selectNZBVideoFilesByEvidence(
@@ -5726,25 +5782,100 @@ func selectNZBVideoFilesByEvidence(
 	allowSubjectFallback bool,
 ) ([]nzbVideoSelection, map[int]bool) {
 	if len(exactIndexes) > 0 {
-		selected := selectNZBVideoFiles(files)
-		out := selected[:0]
-		for _, selection := range selected {
-			if exactIndexes[selection.NZBFileIdx] {
-				out = append(out, selection)
+		// Some season packs contain one PAR2 set per episode. A match
+		// from the first set must not discard the rest of a named pack.
+		// Only add named episodic members when the independent direct
+		// signature classification supports them.
+		if magic.Format == archiveparser.FormatMKV || magic.Format == archiveparser.FormatMP4 {
+			episodes := make(map[int]bool)
+			for i, file := range files {
+				name := nzbVideoSubjectName(file.Subject)
+				if _, _, ok := identitycheck.ParseSeasonEpisode(file.Subject); ok && isPAR2VideoName(name) {
+					episodes[i] = true
+				}
+			}
+			if len(episodes) > 1 {
+				for idx := range episodes {
+					exactIndexes[idx] = true
+				}
+			}
+			for _, idx := range magic.VideoFileIndexes {
+				if idx >= 0 && idx < len(files) {
+					exactIndexes[idx] = true
+				}
+			}
+			if len(magic.VideoFileIndexes) > 1 {
+				for _, selection := range selectNZBVideoFiles(files) {
+					exactIndexes[selection.NZBFileIdx] = true
+				}
+			}
+		}
+		var out []nzbVideoSelection
+		for idx, file := range files {
+			if exactIndexes[idx] {
+				out = append(out, nzbVideoSelection{NZBFileIdx: idx, File: file})
 			}
 		}
 		return out, exactIndexes
 	}
 	if magic.Format == archiveparser.FormatMKV || magic.Format == archiveparser.FormatMP4 {
 		if magic.FileIndex >= 0 && magic.FileIndex < len(files) {
-			return []nzbVideoSelection{{NZBFileIdx: magic.FileIndex, File: files[magic.FileIndex]}}, map[int]bool{magic.FileIndex: true}
+			// A direct-video signature classifies the release. Keep the
+			// positively identified files and, for a named video pack,
+			// all other video filenames in the NZB.
+			exact := map[int]bool{magic.FileIndex: true}
+			for _, idx := range magic.VideoFileIndexes {
+				if idx >= 0 && idx < len(files) {
+					exact[idx] = true
+				}
+			}
+			var named []int
+			episodeCount := 0
+			primaryNamed := false
+			for i, file := range files {
+				name := nzbVideoSubjectName(file.Subject)
+				if !isPAR2VideoName(name) {
+					continue
+				}
+				named = append(named, i)
+				primaryNamed = primaryNamed || exact[i]
+				if _, _, ok := identitycheck.ParseSeasonEpisode(file.Subject); ok {
+					episodeCount++
+				}
+			}
+			if primaryNamed || episodeCount > 1 || len(magic.VideoFileIndexes) > 1 {
+				for _, idx := range named {
+					exact[idx] = true
+				}
+			}
+			var selected []nzbVideoSelection
+			for i, file := range files {
+				if exact[i] {
+					selected = append(selected, nzbVideoSelection{NZBFileIdx: i, File: file})
+				}
+			}
+			return selected, exact
 		}
 		return nil, nil
 	}
 	if magic.Format != archiveparser.FormatUnknown || magic.Ambiguous || !allowSubjectFallback {
 		return nil, nil
 	}
-	return selectNZBVideoFiles(files), nil
+	selected := selectNZBVideoFiles(files)
+	if len(selected) == 1 {
+		for i, file := range files {
+			lower := strings.ToLower(file.Subject)
+			for _, ext := range nzbVideoExts {
+				if strings.Contains(lower, ext) {
+					if i != selected[0].NZBFileIdx {
+						return selected, map[int]bool{selected[0].NZBFileIdx: true}
+					}
+					return selected, nil
+				}
+			}
+		}
+	}
+	return selected, nil
 }
 
 func isPAR2VideoName(name string) bool {
@@ -6000,6 +6131,92 @@ func writeNZBStrmExactNZBFile(item *store.Item, baseProxyURL string, strmRoot st
 }
 
 func writeNZBStrmWithExactNZBFile(item *store.Item, baseProxyURL string, strmRoot string, fileIndex int, subject string, exactNZBFileIndex *int) (strmPathOut string, strmURLOut string, err error) {
+	name := nzbDirectVideoName(item.DisplayName, subject)
+	return writeNZBStrmNamed(item, baseProxyURL, strmRoot, name, exactNZBFileIndex)
+}
+
+// A per-file SFV/PAR2 subject sometimes provides an episode token while
+// the video subject only gives an opaque filename. Require a matching
+// companion stem and an unambiguous token; never assign episodes by size
+// or by the position of unrelated recovery files.
+func addNZBCompanionEpisodeHints(files []nntp.NZBFile, videos []nzbVideoSelection) []nzbVideoSelection {
+	hints := make(map[string]string)
+	for _, file := range files {
+		name := strings.ToLower(nzbSubjectFileName(html.UnescapeString(file.Subject)))
+		ext := filepath.Ext(name)
+		if ext != ".sfv" && ext != ".par2" {
+			continue
+		}
+		season, episode, ok := identitycheck.ParseSeasonEpisode(file.Subject)
+		if !ok {
+			continue
+		}
+		key := stripVideoExtension(strings.TrimSuffix(name, ext))
+		token := fmt.Sprintf("S%02dE%02d", season, episode)
+		if previous, exists := hints[key]; exists && previous != token {
+			hints[key] = ""
+		} else {
+			hints[key] = token
+		}
+	}
+	out := append([]nzbVideoSelection(nil), videos...)
+	for i, selection := range out {
+		if _, _, ok := identitycheck.ParseSeasonEpisode(selection.File.Subject); ok {
+			continue
+		}
+		key := stripVideoExtension(strings.ToLower(nzbSubjectFileName(html.UnescapeString(selection.File.Subject))))
+		if token := hints[key]; token != "" {
+			out[i].File.Subject += " " + token
+		}
+	}
+	return out
+}
+
+var nzbReleaseEpisode = regexp.MustCompile(`(?i)\bs[0-9]{1,3}e[0-9]{1,3}(?:-?e[0-9]{1,3})?\b`)
+
+func nzbDirectVideoName(release, subject string) string {
+	name := episodeNameFromSubject(subject)
+	if quoted := nzbSubjectFileName(html.UnescapeString(subject)); quoted != html.UnescapeString(subject) {
+		name = sanitizeNZBName(stripVideoExtension(quoted))
+	}
+	season, episode, hasEpisode := identitycheck.ParseSeasonEpisode(subject)
+	_, _, nameHasEpisode := identitycheck.ParseSeasonEpisode(name)
+	if hasEpisode && !nameHasEpisode || name == "" || !looksLikeEpisodeName(name) {
+		name = sanitizeNZBName(strings.TrimSuffix(release, ".nzb"))
+		if strings.HasSuffix(strings.ToLower(name), ".nzb") {
+			name = name[:len(name)-4]
+		}
+		if hasEpisode {
+			if s, e, ok := identitycheck.ParseSeasonEpisode(name); !ok || s != season || e != episode {
+				token := fmt.Sprintf("S%02dE%02d", season, episode)
+				if loc := nzbReleaseEpisode.FindStringIndex(name); loc != nil {
+					name = name[:loc[0]] + token + name[loc[1]:]
+				} else {
+					name += "." + token
+				}
+			}
+		}
+	}
+	return name
+}
+
+// Make names unique even if an obfuscated pack has no recoverable episode
+// tokens or two subjects sanitize to the same name.
+func nzbDirectVideoNames(release string, selections []nzbVideoSelection) []string {
+	names := make([]string, len(selections))
+	seen := make(map[string]bool)
+	for i, selection := range selections {
+		name := nzbDirectVideoName(release, selection.File.Subject)
+		for seen[strings.ToLower(name)] {
+			name += fmt.Sprintf(".file%d", selection.NZBFileIdx)
+		}
+		seen[strings.ToLower(name)] = true
+		names[i] = name
+	}
+	return names
+}
+
+func writeNZBStrmNamed(item *store.Item, baseProxyURL, strmRoot, name string, exactNZBFileIndex *int) (strmPathOut string, strmURLOut string, err error) {
 	// Strip .nzb suffix from dir name so Sonarr can match episode patterns.
 	dirName := item.DisplayName
 	if strings.HasSuffix(strings.ToLower(dirName), ".nzb") {
@@ -6017,20 +6234,6 @@ func writeNZBStrmWithExactNZBFile(item *store.Item, baseProxyURL string, strmRoo
 	releaseDir, err := safeJoinUnder(categoryDir, releaseDirName)
 	if err != nil {
 		return "", "", fmt.Errorf("writeNZBStrm: release path: %w", err)
-	}
-
-	// Derive episode filename from NZB subject; fall back to displayName
-	// when the extracted name looks obfuscated (no SxxExx pattern) or empty.
-	name := episodeNameFromSubject(subject)
-	if name == "" || !looksLikeEpisodeName(name) {
-		name = item.DisplayName
-		if strings.HasSuffix(strings.ToLower(name), ".nzb") {
-			name = name[:len(name)-4]
-		}
-		name = sanitizeNZBName(name)
-	}
-	if name == "." || name == ".." {
-		name = "unknown"
 	}
 
 	// WebDAV URL: Jellyfin follows this URL, hits the WebDAV handler, probes

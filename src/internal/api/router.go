@@ -872,6 +872,18 @@ func (s *Server) prefetchNNTPSeek(ctx context.Context, item *store.Item, prov pr
 		src = sourceProvider.SeekRARSource(ctx, item.ID, contentKey, *item.RarManifest)
 	case item.IsZIPArchive():
 		src = sourceProvider.SeekZIPSource(ctx, item.ID, contentKey, *item.ZIPManifest, fileIndex)
+	case item.SourceURI != nil && nntp.HasExactFileIndex(ctx):
+		exactProvider, ok := prov.(interface {
+			PrewarmFileSource(string, string, int, []nntp.NZBSegment) rangecache.ChunkSource
+		})
+		if !ok {
+			return
+		}
+		parsed, err := nntp.ParseNZB([]byte(*item.SourceURI))
+		if err != nil || fileIndex < 0 || fileIndex >= len(parsed.Files) {
+			return
+		}
+		src = exactProvider.PrewarmFileSource(item.ID, contentKey, fileIndex, parsed.Files[fileIndex].Segments)
 	case item.SourceURI != nil:
 		src = sourceProvider.SeekFileSource(item.ID, []byte(*item.SourceURI), fileIndex)
 	}
@@ -3251,6 +3263,177 @@ func (s *Server) pickDebridProvider(item *store.Item) provider.Provider {
 	return s.prov // default: first provider in providerOrder
 }
 
+func (s *Server) isTorBoxBacked(item *store.Item) bool {
+	if item == nil || item.SourceType == store.SourceTypeHTTP ||
+		(item.SourceType == store.SourceTypeNZB && item.RemoteID == nil && item.QueuedID == nil) {
+		return false
+	}
+	p := s.pickDebridProvider(item)
+	return p != nil && p.Name() == "torbox"
+}
+
+func (s *Server) cachedTorBoxProbeEntry(itemID, fileID string) *resolveCacheEntry {
+	if archiveID, _, ok := strings.Cut(fileID, ":zip:"); ok {
+		fileID = archiveID
+	}
+	entry := s.resolveEntryFor(itemID, fileID)
+	// A requestdl permalink is not a resolved CDN URL. Some failed
+	// playback preflights leave the original permalink in the cache.
+	if entry == nil || entry.cdnURL == "" || sameSchemeAndHost(entry.cdnURL, s.cfg.TorBox.BaseURL) {
+		return nil
+	}
+	return entry
+}
+
+func (s *Server) torBoxProbeReady(item *store.Item, fileID string) bool {
+	if isTorrentRARFileID(fileID) {
+		manifest := item.Metadata.TorrentRARManifest
+		if manifest == nil || len(manifest.Parts) == 0 {
+			return false
+		}
+		for _, part := range manifest.Parts {
+			if s.cachedTorBoxProbeEntry(item.ID, part.FileID) == nil {
+				return false
+			}
+		}
+		return true
+	}
+	return s.cachedTorBoxProbeEntry(item.ID, fileID) != nil
+}
+
+// PrimeTorBoxProbeURLs follows the requestdl permalinks already obtained by
+// the grab resolver, while it still owns the item and before marking it
+// completed. Keep only direct CDN URLs in memory; future ffprobe-only reads
+// never need to resolve a provider URL themselves. The caller may reuse the
+// returned direct URLs for its existing preflight and archive work.
+func (s *Server) PrimeTorBoxProbeURLs(ctx context.Context, item *store.Item, files []provider.CachedFile) {
+	if !s.isTorBoxBacked(item) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	for i := range files {
+		file := &files[i]
+		if ctx.Err() != nil {
+			return
+		}
+		if file.FileID == "" || file.RequestDLURL == "" {
+			continue
+		}
+		if !sameSchemeAndHost(file.RequestDLURL, s.cfg.TorBox.BaseURL) {
+			s.cacheResolveEntry(item.ID, file.FileID, file.RequestDLURL, fileExtContentType(file.Name), file.Size, nil)
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, file.RequestDLURL, nil)
+		if err != nil {
+			continue
+		}
+		var lease *accountgov.Lease
+		if s.torrentGov != nil {
+			lease, err = s.torrentGov.Acquire(ctx, TorrentCDNGovOp, accountgov.PriorityGrab, item.ID)
+			if err != nil {
+				return
+			}
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			if lease != nil {
+				lease.Release()
+			}
+			continue
+		}
+		location, locationErr := resp.Location()
+		_ = resp.Body.Close()
+		if lease != nil {
+			lease.Release()
+		}
+		if resp.StatusCode < 300 || resp.StatusCode >= 400 || locationErr != nil ||
+			(location.Scheme != "http" && location.Scheme != "https") || sameSchemeAndHost(location.String(), s.cfg.TorBox.BaseURL) {
+			continue
+		}
+		file.RequestDLURL = location.String()
+		s.cacheResolveEntry(item.ID, file.FileID, file.RequestDLURL, fileExtContentType(file.Name), file.Size, nil)
+	}
+}
+
+func (s *Server) serveTorBoxProbeBytes(w http.ResponseWriter, r *http.Request, itemID, fileID string, cached *resolveCacheEntry) {
+	if s.cdnBreaker.Open() {
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if s.torrentGov != nil {
+		lease, err := s.torrentGov.Acquire(r.Context(), TorrentCDNGovOp, accountgov.PriorityGrab, itemID)
+		if err != nil {
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		defer lease.Release()
+	}
+	upstream, err := http.NewRequestWithContext(r.Context(), http.MethodGet, cached.cdnURL, nil)
+	if err != nil {
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	upstream.Header.Set("User-Agent", httpstream.DefaultUserAgent)
+	upstream.Header.Set("Range", r.Header.Get("Range"))
+	resp, err := s.torBoxProbeClient(func() { s.resolveCache.CompareAndDelete(resolveKey(itemID, fileID), cached) }).Do(upstream)
+	if err != nil {
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	for _, header := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
+		if value := resp.Header.Get(header); value != "" {
+			w.Header().Set(header, value)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	// No playback coverage/proposal writes, no playback read-ahead.
+	n, _ := io.Copy(w, resp.Body)
+	if n > 0 && s.egressMeter != nil {
+		s.egressMeter.AddPassthroughBytes(n)
+	}
+}
+
+func (s *Server) torBoxProbeClient(unavailable func()) *http.Client {
+	client := *http.DefaultClient
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	client.Transport = probeCDNTransport{base: transport, unavailable: unavailable}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 || sameSchemeAndHost(req.URL.String(), s.cfg.TorBox.BaseURL) {
+			unavailable()
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
+	return &client
+}
+
+// An unavailable CDN is transport evidence, never a media verdict. Evict
+// only the exact entry that failed so a concurrent playback refresh wins.
+type probeCDNTransport struct {
+	base        http.RoundTripper
+	unavailable func()
+}
+
+func (t probeCDNTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if req.Context().Err() == nil && (err != nil || resp != nil && (cdnRefreshStatus(resp.StatusCode) || resp.StatusCode >= 500)) {
+		t.unavailable()
+	}
+	return resp, err
+}
+
 func splitCSV(v string) []string {
 	raw := strings.Split(strings.TrimSpace(v), ",")
 	out := make([]string, 0, len(raw))
@@ -3354,7 +3537,8 @@ func (s *Server) accountNZBStreamResult(ctx context.Context, r *http.Request, it
 
 func (s *Server) handleStreamProxy(w http.ResponseWriter, r *http.Request) {
 	playbackStarted := s.nowUTC()
-	if r.URL.Query().Get("probe") == "1" {
+	isProbe := r.URL.Query().Get("probe") == "1"
+	if isProbe {
 		// ffprobe reads a few MB; don't let it open a full playback-sized
 		// readahead window (an arr season-pack import probes every episode).
 		r = r.WithContext(rangecache.WithProbe(r.Context()))
@@ -3413,7 +3597,7 @@ func (s *Server) handleStreamProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Not Found", http.StatusNotFound)
 		return
 	}
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet && !isProbe {
 		ctx = playbackcoverage.WithRepresentation(ctx, s.playbackRepresentationID(ctx, item, fileID))
 		ctx = withPlaybackProposalTarget(ctx, item, fileID, 0)
 		ctx = rangecache.WithPlaybackTelemetry(ctx, string(item.SourceType), playbackStarted)
@@ -3458,8 +3642,10 @@ func (s *Server) handleStreamProxy(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Update last_played_at for NZB items (no janitor timer needed — nothing to delete from TorBox)
-		if err := s.persistLastPlayedAt(ctx, item); err != nil {
-			s.log.Warn("stream: update last_played_at failed", "item_id", item.ID, "error", err)
+		if !isProbe {
+			if err := s.persistLastPlayedAt(ctx, item); err != nil {
+				s.log.Warn("stream: update last_played_at failed", "item_id", item.ID, "error", err)
+			}
 		}
 
 		// Dead-letter breaker (Surface 3): if an item's NNTP stream has repeatedly
@@ -3485,7 +3671,9 @@ func (s *Server) handleStreamProxy(w http.ResponseWriter, r *http.Request) {
 		if bps := streamBitrateForItem(item, fileID); bps > 0 {
 			ctx = rangecache.WithStreamBitrate(ctx, bps)
 		}
-		s.prefetchNNTPSeek(ctx, item, usenetProv, fileIndex, contentKey, r.Header.Get("Range"))
+		if !isProbe {
+			s.prefetchNNTPSeek(ctx, item, usenetProv, fileIndex, contentKey, r.Header.Get("Range"))
+		}
 		if item.IsRARSplit() {
 			s.log.Info("stream: nntp RAR play started",
 				"item_id", itemID,
@@ -3573,6 +3761,24 @@ func (s *Server) handleStreamProxy(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 		}
 		w.WriteHeader(http.StatusOK)
+		return
+	}
+	// A TorBox metadata probe may consume an already-resolved CDN URL, but
+	// must never start a resolve, re-add an item, or drive playback recovery.
+	// Keep this separate from the playback cache/session path: a probe seeking
+	// through a playing item's existing readahead session can otherwise cause
+	// that session to re-resolve its upstream URL.
+	if isProbe && s.isTorBoxBacked(item) {
+		cached := s.cachedTorBoxProbeEntry(item.ID, fileID)
+		if cached == nil {
+			http.Error(w, "Probe CDN URL unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if strings.Contains(fileID, ":zip:") {
+			s.serveTorBoxZIPProbe(w, r, item, fileID, cached)
+			return
+		}
+		s.serveTorBoxProbeBytes(w, r, item.ID, fileID, cached)
 		return
 	}
 
@@ -3788,8 +3994,6 @@ func (s *Server) handleStreamProxy(w http.ResponseWriter, r *http.Request) {
 	//     user never watched;
 	//   - they retain the same bounded relay concurrency and timeouts as before,
 	//     but remain on DH's byte-proxy path so no upstream URL reaches ffprobe.
-	isProbe := r.URL.Query().Get("probe") == "1"
-
 	// reconciliation has an accurate timestamp.
 	if !isProbe {
 		if uerr := s.persistLastPlayedAt(ctx, item); uerr != nil {
