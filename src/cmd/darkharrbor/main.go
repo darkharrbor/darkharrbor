@@ -5085,7 +5085,7 @@ func resolveNZBItem(
 			"event", "par2_video_recovery", "count", len(exactVideoIndexes))
 	}
 	magic, allowSubjectFallback := classifyNZBContent(ctx, log, nntpProviders, usenetOrder, item.ID, parsedNZB)
-	videoFiles, exactVideoIndexes := selectNZBVideoFilesByEvidence(nzbFiles, exactVideoIndexes, magic, allowSubjectFallback)
+	videoFiles, exactVideoIndexes := selectNZBVideoFilesByEvidence(item.DisplayName, nzbFiles, exactVideoIndexes, magic, allowSubjectFallback)
 
 	// RAR-split NZBs have no direct video entry. Pass the PAR2-enriched parsed
 	// copy so recovered volume names drive exact part selection and ordering.
@@ -5760,7 +5760,7 @@ type nzbVideoSelection struct {
 func selectNZBVideoFiles(files []nntp.NZBFile) []nzbVideoSelection {
 	var out []nzbVideoSelection
 	for idx, file := range files {
-		if isPAR2VideoName(nzbVideoSubjectName(file.Subject)) {
+		if isPAR2VideoName(nzbVideoSubjectName(file.Subject)) && !isNZBSample(file.Subject) {
 			out = append(out, nzbVideoSelection{NZBFileIdx: idx, File: file})
 		}
 	}
@@ -5775,88 +5775,113 @@ func nzbVideoSubjectName(subject string) string {
 	return strings.TrimSpace(name)
 }
 
+var nzbSampleName = regexp.MustCompile(`(?i)(?:^|[. _/\\-])sample(?:[. _/\\-]|$)`)
+var nzbSeasonPackName = regexp.MustCompile(`(?i)\bs[0-9]{1,3}\b`)
+
+func isNZBSample(subject string) bool {
+	name := nzbVideoSubjectName(subject)
+	// An episode title can itself contain "Sample". Treat the token
+	// as a companion marker only after the episode token, at the end
+	// of the stem, or as its own directory.
+	if loc := nzbReleaseEpisode.FindStringIndex(name); loc != nil {
+		return nzbSampleName.MatchString(name[loc[1]:])
+	}
+	stem := stripVideoExtension(name)
+	return strings.EqualFold(filepath.Base(stem), "sample") ||
+		strings.HasSuffix(strings.ToLower(stem), ".sample") ||
+		strings.Contains(strings.ToLower(strings.ReplaceAll(stem, "\\", "/")), "/sample/")
+}
+
+// Prefer the actual filename: an NZB subject can repeat an episode token
+// in the prefix and in its quoted filename.
+func nzbSubjectEpisode(subject string) (season, episode int, ok bool) {
+	if season, episode, ok = identitycheck.ParseSeasonEpisode(nzbVideoSubjectName(subject)); ok {
+		return season, episode, true
+	}
+	return identitycheck.ParseSeasonEpisode(subject)
+}
+
 func selectNZBVideoFilesByEvidence(
+	releaseTitle string,
 	files []nntp.NZBFile,
 	exactIndexes map[int]bool,
 	magic nntp.MagicClassification,
 	allowSubjectFallback bool,
 ) ([]nzbVideoSelection, map[int]bool) {
-	if len(exactIndexes) > 0 {
-		// Some season packs contain one PAR2 set per episode. A match
-		// from the first set must not discard the rest of a named pack.
-		// Only add named episodic members when the independent direct
-		// signature classification supports them.
-		if magic.Format == archiveparser.FormatMKV || magic.Format == archiveparser.FormatMP4 {
-			episodes := make(map[int]bool)
-			for i, file := range files {
-				name := nzbVideoSubjectName(file.Subject)
-				if _, _, ok := identitycheck.ParseSeasonEpisode(file.Subject); ok && isPAR2VideoName(name) {
-					episodes[i] = true
-				}
-			}
-			if len(episodes) > 1 {
-				for idx := range episodes {
-					exactIndexes[idx] = true
-				}
-			}
-			for _, idx := range magic.VideoFileIndexes {
-				if idx >= 0 && idx < len(files) {
-					exactIndexes[idx] = true
-				}
-			}
-			if len(magic.VideoFileIndexes) > 1 {
-				for _, selection := range selectNZBVideoFiles(files) {
-					exactIndexes[selection.NZBFileIdx] = true
-				}
+	directMagic := magic.Format == archiveparser.FormatMKV || magic.Format == archiveparser.FormatMP4
+	if len(exactIndexes) > 0 || directMagic {
+		exact := make(map[int]bool)
+		for idx, matched := range exactIndexes {
+			if matched && idx >= 0 && idx < len(files) {
+				exact[idx] = true
 			}
 		}
-		var out []nzbVideoSelection
+		if len(exact) == 0 {
+			if !directMagic || magic.FileIndex < 0 || magic.FileIndex >= len(files) {
+				return nil, nil
+			}
+			exact[magic.FileIndex] = true
+		}
+
+		// Distinct episodes establish a pack, even when one PAR2 set
+		// describes only the first episode. A season-only or range title
+		// also permits positively identified opaque members of the pack.
+		type episodeKey struct{ season, episode int }
+		episodeFiles := make(map[int]episodeKey)
+		episodes := make(map[episodeKey]bool)
 		for idx, file := range files {
-			if exactIndexes[idx] {
-				out = append(out, nzbVideoSelection{NZBFileIdx: idx, File: file})
+			if isNZBSample(file.Subject) || !isPAR2VideoName(nzbVideoSubjectName(file.Subject)) {
+				continue
+			}
+			if season, episode, ok := nzbSubjectEpisode(file.Subject); ok {
+				key := episodeKey{season, episode}
+				episodeFiles[idx] = key
+				episodes[key] = true
 			}
 		}
-		return out, exactIndexes
-	}
-	if magic.Format == archiveparser.FormatMKV || magic.Format == archiveparser.FormatMP4 {
-		if magic.FileIndex >= 0 && magic.FileIndex < len(files) {
-			// A direct-video signature classifies the release. Keep the
-			// positively identified files and, for a named video pack,
-			// all other video filenames in the NZB.
-			exact := map[int]bool{magic.FileIndex: true}
-			for _, idx := range magic.VideoFileIndexes {
-				if idx >= 0 && idx < len(files) {
-					exact[idx] = true
+		_, _, singleEpisode := identitycheck.ParseSeasonEpisode(releaseTitle)
+		packTitle := !singleEpisode && (nzbSeasonPackName.MatchString(releaseTitle) || nzbReleaseEpisode.MatchString(releaseTitle))
+		isPack := !singleEpisode && (len(episodes) > 1 || packTitle)
+		if directMagic && isPack {
+			// Prefer exact PAR2 members over unverified same-episode
+			// companions, then add at most one named file per episode.
+			seen := make(map[episodeKey]bool)
+			for idx := range exact {
+				if key, ok := episodeFiles[idx]; ok {
+					seen[key] = true
 				}
 			}
-			var named []int
-			episodeCount := 0
-			primaryNamed := false
-			for i, file := range files {
-				name := nzbVideoSubjectName(file.Subject)
-				if !isPAR2VideoName(name) {
+			for idx := range files {
+				if key, ok := episodeFiles[idx]; ok && !seen[key] {
+					exact[idx] = true
+					seen[key] = true
+				}
+			}
+			for _, idx := range magic.VideoFileIndexes {
+				if idx < 0 || idx >= len(files) || isNZBSample(files[idx].Subject) {
 					continue
 				}
-				named = append(named, i)
-				primaryNamed = primaryNamed || exact[i]
-				if _, _, ok := identitycheck.ParseSeasonEpisode(file.Subject); ok {
-					episodeCount++
-				}
-			}
-			if primaryNamed || episodeCount > 1 || len(magic.VideoFileIndexes) > 1 {
-				for _, idx := range named {
+				// Named episodes were selected above. An opaque file
+				// is useful when the season title establishes a pack.
+				if _, named := episodeFiles[idx]; !named && packTitle {
 					exact[idx] = true
 				}
 			}
-			var selected []nzbVideoSelection
-			for i, file := range files {
-				if exact[i] {
-					selected = append(selected, nzbVideoSelection{NZBFileIdx: i, File: file})
+			if packTitle {
+				for _, selection := range selectNZBVideoFiles(files) {
+					if _, named := episodeFiles[selection.NZBFileIdx]; !named {
+						exact[selection.NZBFileIdx] = true
+					}
 				}
 			}
-			return selected, exact
 		}
-		return nil, nil
+		var selected []nzbVideoSelection
+		for idx, file := range files {
+			if exact[idx] {
+				selected = append(selected, nzbVideoSelection{NZBFileIdx: idx, File: file})
+			}
+		}
+		return selected, exact
 	}
 	if magic.Format != archiveparser.FormatUnknown || magic.Ambiguous || !allowSubjectFallback {
 		return nil, nil
@@ -6179,7 +6204,7 @@ func nzbDirectVideoName(release, subject string) string {
 	if quoted := nzbSubjectFileName(html.UnescapeString(subject)); quoted != html.UnescapeString(subject) {
 		name = sanitizeNZBName(stripVideoExtension(quoted))
 	}
-	season, episode, hasEpisode := identitycheck.ParseSeasonEpisode(subject)
+	season, episode, hasEpisode := nzbSubjectEpisode(subject)
 	_, _, nameHasEpisode := identitycheck.ParseSeasonEpisode(name)
 	if hasEpisode && !nameHasEpisode || name == "" || !looksLikeEpisodeName(name) {
 		name = sanitizeNZBName(strings.TrimSuffix(release, ".nzb"))

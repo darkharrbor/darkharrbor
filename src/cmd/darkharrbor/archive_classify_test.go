@@ -103,7 +103,7 @@ func TestSelectNZBVideoFilesByEvidencePrecedence(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got, exact := selectNZBVideoFilesByEvidence(files, test.exact, test.magic, test.allowSubject)
+			got, exact := selectNZBVideoFilesByEvidence("", files, test.exact, test.magic, test.allowSubject)
 			if test.wantIndex < 0 {
 				if len(got) != 0 {
 					t.Fatalf("selection = %+v, want abstention", got)
@@ -121,5 +121,56 @@ func TestSelectNZBVideoFilesByEvidencePrecedence(t *testing.T) {
 				t.Fatalf("exact[%d] = %t, want %t", got[0].NZBFileIdx, exact[got[0].NZBFileIdx], test.wantExact)
 			}
 		})
+	}
+}
+
+func TestNZBDirectSelectionExcludesSameEpisodeSamples(t *testing.T) {
+	files := []nntp.NZBFile{
+		{Subject: `"Show.S04E01.mkv"`, TotalBytes: 900},
+		{Subject: `"Show.S04E01.sample.mkv"`, TotalBytes: 10},
+		{Subject: `"9f8e7d6c"`, TotalBytes: 9},
+	}
+	for _, title := range []string{"", "Show.S04E01"} {
+		for _, exact := range []map[int]bool{nil, {0: true}} {
+			for _, observed := range [][]int{nil, {0, 1, 2}} {
+				got, indexes := selectNZBVideoFilesByEvidence(title, files, exact, nntp.MagicClassification{
+					Format: archiveparser.FormatMKV, FileIndex: 0, VideoFileIndexes: observed,
+				}, false)
+				if len(got) != 1 || got[0].NZBFileIdx != 0 || len(indexes) != 1 {
+					t.Fatalf("title=%q exact=%v magic=%v: got %v indexes %v, want original file only", title, exact, observed, got, indexes)
+				}
+			}
+		}
+	}
+}
+
+func TestNZBDirectSelectionUsesEpisodeFromQuotedName(t *testing.T) {
+	files := []nntp.NZBFile{
+		{Subject: `[1/2] Show.S04E01 - "Show.S04E01.mkv" yEnc`},
+		{Subject: `[2/2] Show.S04E02 - "Show.S04E02.mkv" yEnc`},
+		{Subject: `"Show.S04E02.sample.mkv" yEnc`},
+	}
+	for _, exact := range []map[int]bool{nil, {0: true}} {
+		got, indexes := selectNZBVideoFilesByEvidence("", files, exact, nntp.MagicClassification{
+			Format: archiveparser.FormatMKV, FileIndex: 0, VideoFileIndexes: []int{0, 1, 2},
+		}, false)
+		if len(got) != 2 || got[0].NZBFileIdx != 0 || got[1].NZBFileIdx != 1 || len(indexes) != 2 {
+			t.Fatalf("exact=%v: got %v indexes %v, want both episodes", exact, got, indexes)
+		}
+	}
+}
+
+func TestNZBDirectSelectionKeepsOpaqueSeasonPack(t *testing.T) {
+	files := make([]nntp.NZBFile, 24)
+	indexes := make([]int, len(files))
+	for i := range files {
+		files[i].Subject = `"opaque"`
+		indexes[i] = i
+	}
+	got, exact := selectNZBVideoFilesByEvidence("Show.S04", files, nil, nntp.MagicClassification{
+		Format: archiveparser.FormatMKV, FileIndex: 0, VideoFileIndexes: indexes,
+	}, false)
+	if len(got) != 24 || len(exact) != 24 {
+		t.Fatalf("selected %d exact %d, want 24", len(got), len(exact))
 	}
 }

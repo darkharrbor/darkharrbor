@@ -132,11 +132,11 @@ func TestSeasonPackWritesEachVideoAtExactNZBIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fallback, _ := selectNZBVideoFilesByEvidence(parsed.Files, nil, nntp.MagicClassification{Format: archiveparser.FormatUnknown, FileIndex: -1}, true)
+	fallback, _ := selectNZBVideoFilesByEvidence("Show.S04", parsed.Files, nil, nntp.MagicClassification{Format: archiveparser.FormatUnknown, FileIndex: -1}, true)
 	if len(fallback) != 24 {
 		t.Fatalf("subject fallback selected %d videos, want 24", len(fallback))
 	}
-	videos, exact := selectNZBVideoFilesByEvidence(parsed.Files, nil, nntp.MagicClassification{Format: archiveparser.FormatMKV, FileIndex: 1}, false)
+	videos, exact := selectNZBVideoFilesByEvidence("Show.S04", parsed.Files, nil, nntp.MagicClassification{Format: archiveparser.FormatMKV, FileIndex: 1}, false)
 	if len(videos) != 24 {
 		t.Fatalf("selected %d videos, want 24", len(videos))
 	}
