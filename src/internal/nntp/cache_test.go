@@ -484,3 +484,16 @@ func TestDiskReadaheadPlaybackSourceLimits(t *testing.T) {
 		t.Fatal("deep read-ahead enabled without prefetch connections")
 	}
 }
+
+func TestExactNZBIndexRetainsNonVideoPositions(t *testing.T) {
+	files := []NZBFile{
+		{Subject: "metadata.par2"},
+		{Subject: "Show.S04E01.mkv"},
+		{Subject: "Show.S04E02.mkv"},
+	}
+	legacy := indexedNZBFiles(context.Background(), files)
+	raw := indexedNZBFiles(WithExactFileIndex(context.Background()), files)
+	if len(legacy) != 2 || legacy[1].Subject != files[2].Subject || len(raw) != 3 || raw[1].Subject != files[1].Subject {
+		t.Fatalf("legacy=%v raw=%v", legacy, raw)
+	}
+}

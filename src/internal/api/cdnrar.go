@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,7 +17,7 @@ import (
 	"github.com/darkharrbor/darkharrbor/internal/store"
 )
 
-func (s *Server) torrentRARByteSource(ctx context.Context, item *store.Item) (bytesource.ByteSource, error) {
+func (s *Server) torrentRARByteSource(ctx context.Context, item *store.Item, probeOnly bool) (bytesource.ByteSource, error) {
 	manifest := item.Metadata.TorrentRARManifest
 	if manifest == nil || len(manifest.Parts) == 0 {
 		return nil, fmt.Errorf("cdnrar: missing manifest")
@@ -27,6 +29,21 @@ func (s *Server) torrentRARByteSource(ctx context.Context, item *store.Item) (by
 	sources := make([]bytesource.ByteSource, len(manifest.Parts))
 	for i, part := range manifest.Parts {
 		part := part
+		if probeOnly {
+			cached := s.cachedTorBoxProbeEntry(item.ID, part.FileID)
+			if cached == nil {
+				return nil, fmt.Errorf("cdnrar: probe CDN URL unavailable")
+			}
+			key := "cdnrar|" + resolveKey(item.ID, part.FileID)
+			client := s.torBoxProbeClient(func() { s.resolveCache.CompareAndDelete(resolveKey(item.ID, part.FileID), cached) })
+			source, err := newCDNByteSource(key, cached.cdnURL, part.ArchiveSize, windowBytes,
+				"application/vnd.rar", nil, nil, s.torrentGov, accountgov.PriorityGrab, item.ID, client)
+			if err != nil {
+				return nil, err
+			}
+			sources[i] = source
+			continue
+		}
 		value, err, _ := s.resolveGroup.Do("cdnrar|"+resolveKey(item.ID, part.FileID), func() (interface{}, error) {
 			reresolve := func(rctx context.Context) (string, error) {
 				s.invalidateResolveEntry(item.ID, part.FileID)
@@ -45,6 +62,7 @@ func (s *Server) torrentRARByteSource(ctx context.Context, item *store.Item) (by
 					s.torrentGov,
 					accountgov.PriorityPlayback,
 					item.ID,
+					nil,
 				)
 			}
 			dlURL, err := s.pickDebridProvider(item).RequestDownloadURL(ctx, item, part.FileID)
@@ -102,7 +120,9 @@ func (s *Server) handleTorrentRAR(w http.ResponseWriter, r *http.Request, item *
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "archive_cache_unavailable"})
 		return
 	}
-	src, err := s.torrentRARByteSource(r.Context(), item)
+	isProbe := r.URL.Query().Get("probe") == "1"
+	probeOnly := isProbe && s.isTorBoxBacked(item)
+	src, err := s.torrentRARByteSource(r.Context(), item, probeOnly)
 	if err != nil {
 		s.log.Warn("stream: cdn RAR resolve failed", "item_id", item.ID, "error", httpstream.Sanitize(err))
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": httpstream.Sanitize(err)})
@@ -117,10 +137,12 @@ func (s *Server) handleTorrentRAR(w http.ResponseWriter, r *http.Request, item *
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "archive_source_unavailable"})
 		return
 	}
-	if uerr := s.persistLastPlayedAt(r.Context(), item); uerr != nil {
-		s.log.Warn("stream: update last_played_at", "item_id", item.ID, "error", uerr)
+	if !isProbe {
+		if uerr := s.persistLastPlayedAt(r.Context(), item); uerr != nil {
+			s.log.Warn("stream: update last_played_at", "item_id", item.ID, "error", uerr)
+		}
+		s.ResetJanitorTimer(item.ID, time.Duration(s.cfg.Lifecycle.CleanupHours)*time.Hour)
 	}
-	s.ResetJanitorTimer(item.ID, time.Duration(s.cfg.Lifecycle.CleanupHours)*time.Hour)
 	s.log.Info("stream: cdn RAR play started", "item_id", item.ID, "parts", len(manifest.Parts))
 
 	w.Header().Set("Content-Type", contentType)
@@ -129,7 +151,11 @@ func (s *Server) handleTorrentRAR(w http.ResponseWriter, r *http.Request, item *
 		minBuf = 2
 	}
 	cw := &countingWriter{ResponseWriter: w}
-	if err := s.streamCache.Stream(r.Context(), chunks, s.streamMode(), manifest.TotalSize, cw, r.Header.Get("Range"), minBuf); err != nil {
+	mode := s.streamMode()
+	if probeOnly {
+		mode = rangecache.ModeNone // avoid borrowing a playback source with a re-resolver
+	}
+	if err := s.streamCache.Stream(r.Context(), chunks, mode, manifest.TotalSize, cw, r.Header.Get("Range"), minBuf); err != nil {
 		s.log.Warn("stream: cdn RAR cache stream error", "item_id", item.ID, "error", httpstream.Sanitize(err))
 	}
 	if cw.n > 0 && s.egressMeter != nil {
@@ -139,4 +165,40 @@ func (s *Server) handleTorrentRAR(w http.ResponseWriter, r *http.Request, item *
 
 func isTorrentRARFileID(fileID string) bool {
 	return strings.HasPrefix(fileID, "rar:")
+}
+
+// The ZIP's direct CDN URL describes archive bytes, not the member named by
+// the STRM. Use the resolver's stored member offsets for a probe-only range.
+func (s *Server) serveTorBoxZIPProbe(w http.ResponseWriter, r *http.Request, item *store.Item, fileID string, cached *resolveCacheEntry) {
+	archiveID, entryID, _ := strings.Cut(fileID, ":zip:")
+	idx, err := strconv.Atoi(entryID)
+	entries, manifestErr := unzipManifestFromItem(item)
+	if err != nil || manifestErr != nil || idx < 0 || idx >= len(entries) {
+		http.NotFound(w, r)
+		return
+	}
+	entry := entries[idx]
+	if entry.Method != 0 || entry.DataOff <= 0 || entry.Uncompressed <= 0 ||
+		entry.CompressedSize != entry.Uncompressed || entry.DataOff > cached.total || entry.Uncompressed > cached.total-entry.DataOff {
+		http.Error(w, "Archive probe unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	client := s.torBoxProbeClient(func() { s.resolveCache.CompareAndDelete(resolveKey(item.ID, archiveID), cached) })
+	src, err := newCDNByteSource("cdnzip|"+resolveKey(item.ID, archiveID), cached.cdnURL, cached.total,
+		64<<10, "application/zip", nil, nil, s.torrentGov, accountgov.PriorityGrab, item.ID, client)
+	if err != nil {
+		http.Error(w, "Archive probe unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	reader := io.NewSectionReader(probeReaderAt{r.Context(), src}, entry.DataOff, entry.Uncompressed)
+	http.ServeContent(w, r, entry.Filename, time.Time{}, reader)
+}
+
+type probeReaderAt struct {
+	ctx context.Context
+	src bytesource.ByteSource
+}
+
+func (p probeReaderAt) ReadAt(buf []byte, off int64) (int, error) {
+	return p.src.ReadAt(p.ctx, buf, off)
 }

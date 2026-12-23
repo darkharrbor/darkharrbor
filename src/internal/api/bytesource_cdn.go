@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"net/http"
 
 	"github.com/darkharrbor/darkharrbor/internal/accountgov"
 	"github.com/darkharrbor/darkharrbor/internal/bytesource"
@@ -21,14 +22,17 @@ import (
 // ExactSize is true (CDN byte offsets are exact); the offset table is
 // window-aligned and a tail read costs one range GET (TailCostCheap).
 func NewCDNByteSource(key, cdnURL string, total, windowBytes int64, contentType string, reresolve cdnReResolver, invalidate func()) (bytesource.ByteSource, error) {
-	return newCDNByteSource(key, cdnURL, total, windowBytes, contentType, reresolve, invalidate, nil, 0, "")
+	return newCDNByteSource(key, cdnURL, total, windowBytes, contentType, reresolve, invalidate, nil, 0, "", nil)
 }
 
-func newCDNByteSource(key, cdnURL string, total, windowBytes int64, contentType string, reresolve cdnReResolver, invalidate func(), gov *accountgov.Governor, priority accountgov.Priority, session string) (bytesource.ByteSource, error) {
+func newCDNByteSource(key, cdnURL string, total, windowBytes int64, contentType string, reresolve cdnReResolver, invalidate func(), gov *accountgov.Governor, priority accountgov.Priority, session string, client *http.Client) (bytesource.ByteSource, error) {
 	if windowBytes <= 0 {
 		windowBytes = 16 * 1024 * 1024
 	}
 	src := makeCDNSourceFromCache(cdnURL, windowBytes, total, contentType, reresolve)
+	if client != nil {
+		src.client = client
+	}
 	src.key = key
 	src.invalidateResolve = invalidate
 	src.gov = gov

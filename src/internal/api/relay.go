@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/darkharrbor/darkharrbor/internal/mediatruth"
+	"github.com/darkharrbor/darkharrbor/internal/store"
 )
 
 // relayRequest is the D-RELAY endpoint's request body (REDESIGN S10 Gate 5).
@@ -179,6 +180,20 @@ func (s *Server) handleProbeRelay(w http.ResponseWriter, r *http.Request) {
 	if s.tryServeFromMediaTruth(w, r, cacheItemID, cacheFileID, cacheKeyOK, req.Args) {
 		return
 	}
+	// A cold TorBox URL is not a judgment about the media. Fail cheaply
+	// before spawning ffprobe (and without persisting a deterministic failure)
+	// when no previously resolved CDN URL is available to probe. A subsequent
+	// real playback or grab can make that URL available.
+	var torBoxItem *store.Item
+	if itemID, fileID, ok := parseStreamPath(req.URL); ok && s.store != nil {
+		if item, err := s.store.GetItemByID(r.Context(), itemID); err == nil && s.isTorBoxBacked(item) {
+			torBoxItem = item
+			if !s.torBoxProbeReady(item, fileID) || s.cdnBreaker.Open() {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "probe CDN URL unavailable"})
+				return
+			}
+		}
+	}
 
 	select {
 	case s.relaySem <- struct{}{}:
@@ -190,6 +205,10 @@ func (s *Server) handleProbeRelay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "relay busy, try again"})
 		return
 	case <-r.Context().Done():
+		return
+	}
+	if torBoxItem != nil && !s.torBoxProbeReady(torBoxItem, cacheFileID) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "probe CDN URL unavailable"})
 		return
 	}
 
@@ -239,6 +258,10 @@ func (s *Server) handleProbeRelay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "ffprobe-full invocation failed: " + runErr.Error()})
 		return
 	}
+	if exitCode != 0 && torBoxItem != nil && (s.cdnBreaker.Open() || !s.torBoxProbeReady(torBoxItem, fileID) || probeCDNHTTPFailure(stderr)) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "probe CDN URL unavailable"})
+		return
+	}
 
 	// SF-05: cache a deterministic failure (ffprobe genuinely ran and judged
 	// the bytes; identical bytes give an identical verdict) so the next
@@ -265,6 +288,23 @@ func (s *Server) handleProbeRelay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, relayResponse{Stdout: stdout, ExitCode: exitCode})
+}
+
+// ffprobe can report a transport failure even if a concurrent playback has
+// already replaced the failed CDN URL. Its HTTP status is still no basis for
+// permanently rejecting the content.
+func probeCDNHTTPFailure(stderr string) bool {
+	for _, line := range strings.Split(stderr, "\n") {
+		_, status, found := strings.Cut(line, "HTTP error ")
+		if !found || len(status) < 3 {
+			continue
+		}
+		code, err := strconv.Atoi(status[:3])
+		if err == nil && (cdnRefreshStatus(code) || code >= 500) {
+			return true
+		}
+	}
+	return false
 }
 
 // tryServeFromMediaTruth answers a probe request instantly from an item's

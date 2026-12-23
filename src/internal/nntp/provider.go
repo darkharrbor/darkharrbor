@@ -828,6 +828,28 @@ func filterNZBVideoFiles(files []NZBFile) []NZBFile {
 	return out
 }
 
+// exactFileIndexKey distinguishes materialized raw NZB indexes from
+// legacy filtered-video indexes carried by older pointers.
+type exactFileIndexKey struct{}
+
+func WithExactFileIndex(ctx context.Context) context.Context {
+	return context.WithValue(ctx, exactFileIndexKey{}, true)
+}
+
+func HasExactFileIndex(ctx context.Context) bool {
+	exact, _ := ctx.Value(exactFileIndexKey{}).(bool)
+	return exact
+}
+
+func indexedNZBFiles(ctx context.Context, files []NZBFile) []NZBFile {
+	if !HasExactFileIndex(ctx) {
+		if videos := filterNZBVideoFiles(files); len(videos) > 0 {
+			return videos
+		}
+	}
+	return files
+}
+
 // segmentFetchFailureClass classifies a segment-fetch failure into the
 // shared SF-01 vocabulary (§ outcome package). Two failures are
 // permanent-here, meaning retrying this exact article against this exact
@@ -880,14 +902,11 @@ func (p *NNTPProvider) Stream(ctx context.Context, itemID string, nzbData []byte
 	if len(nzb.Files) == 0 {
 		return fmt.Errorf("nntp: stream: no files in NZB")
 	}
-	files := nzb.Files
-	// in the filtered video-file list (matching writeNZBStrm in main.go), not the
-	// full NZB file list which may include NFO/SFV/PAR2 files at index 0.
-	videoFiles := filterNZBVideoFiles(files)
-	if len(videoFiles) > 0 {
-		files = videoFiles
-	}
+	files := indexedNZBFiles(ctx, nzb.Files)
 	if fileIndex < 0 || fileIndex >= len(files) {
+		if HasExactFileIndex(ctx) {
+			return fmt.Errorf("nntp: exact file index out of range")
+		}
 		p.log.Warn("nntp: stream: fileIndex out of range, falling back to 0",
 			"fileIndex", fileIndex, "fileCount", len(files))
 		fileIndex = 0

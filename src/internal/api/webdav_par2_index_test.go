@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/darkharrbor/darkharrbor/internal/config"
+	"github.com/darkharrbor/darkharrbor/internal/nntp"
 	"github.com/darkharrbor/darkharrbor/internal/store"
 )
 
@@ -214,5 +215,34 @@ func TestWebDAVResolveItemFallsBackToBlobAfterArrImport(t *testing.T) {
 				t.Fatalf("index=%d, want %d", index, test.wantIndex)
 			}
 		})
+	}
+}
+
+func TestWebDAVPartialPackImportKeepsExactFileIdentity(t *testing.T) {
+	const ptr = "http://darkharrbor:8381/dav/tv/release/Recovered.Show.S01E01.mkv?nzb_file_index=1"
+	srv, stem := newWebDAVExactIndexServer(t, ptr)
+	ctx := context.Background()
+	item, err := srv.store.GetItemByID(ctx, "webdav-index")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.UpsertStrmBlobAt(ctx, item.ID, 0, "tv/release/"+stem+".strm", ptr); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(*item.StrmPath, filepath.Join(t.TempDir(), "imported.strm")); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(filepath.Dir(*item.StrmPath), "Recovered.Show.S01E02.strm")
+	if err := os.WriteFile(other, []byte("http://darkharrbor:8381/dav/tv/release/Recovered.Show.S01E02.mkv?nzb_file_index=0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/dav/tv/release/"+stem+".mkv?nzb_file_index=1", nil)
+	got, index, err := srv.webdavResolveItem(req)
+	if err != nil || got == nil || index != 1 || !nntp.HasExactFileIndex(req.Context()) {
+		t.Fatalf("item=%v index=%d err=%v exact=%v", got, index, err, nntp.HasExactFileIndex(req.Context()))
+	}
+	got.TotalSize = 300
+	if size := srv.nzbEffectiveSize(req.Context(), got, nil, index); size != 100 {
+		t.Fatalf("episode size=%d, want 100", size)
 	}
 }
